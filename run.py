@@ -1,25 +1,16 @@
 import argparse
-import sys
 from pathlib import Path
-import time
-import torch
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src import Engine
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0,str(ROOT))
 
-from utils.run_utils import load_config, merge_cli  # noqa: E402
+from src.cli import handle_hub_cli, load_config, merge_cli
 
-from src.config import EngineConfig  # noqa: E402
-from vllm_re.src.engine.engine import Engine  # noqa: E402
-from src.model_hub import (  # noqa: E402
-    DEFAULT_CACHE_DIR,
-    QWEN3_REGISTRY,
-    download_models,
-    resolve_model_path,
-)
-from src.sampling_params import SamplingParams
+from src import EngineConfig, SamplingParams
+from src.model_hub import resolve_model_path
 
 DEFAULTS = {
     "model": "Qwen3-0.6B",
@@ -29,114 +20,143 @@ DEFAULTS = {
     "top_p": 0.95,
     "top_k": 20,
     "enforce_eager": True,
+    "torch_compile": False,
+    "enable_zos": False,
+    "compile_mode": "reduce-overhead",
+    "compile_dynamic": True,
     "dtype": "auto",
-    "context_len": 2048,
-    "block_size": 16,
-    "prefix_backend": "hash",
-    "max_num_seqs": 8,
-    "max_num_batched_tokens": 4096,
+    "context_len": 4096,
+    "max_num_seqs": 256,
+    "max_num_batched_tokens": 8192,
     "mix_prefill_decode": True,
+    "kvcache_block_size": 256,
+    "prefix_backend": "hash",
+    "gpu_memory_utilization": 0.9,
+    "num_kvcache_blocks": 0,
 }
 
-def run_single(cfg:dict) -> None:
-    model_path = resolve_model_path(cfg["model"])
-    print(f"Loading {model_path} ...")
-    engine = Engine(
-        EngineConfig(
-            model=str(model_path),
-            # enforce_eager=cfg["enforce_eager"],
-            dtype=cfg["dtype"],
-            context_len=cfg["context_len"],
-            block_size=cfg["block_size"],
-            prefix_backend=cfg["prefix_backend"],
-        ))
 
-    prompt = cfg["prompt"]
-    print(f"Prompt: {prompt}\n{prompt}", end="", flush=True)
-    start = time.perf_counter()
-    n = 0
-    for tok in engine.generate(
-        prompt,
-        max_new_tokens=cfg["max_new_tokens"],
-        temperature=cfg["temperature"],
-        top_p=cfg["top_p"],
-        top_k=cfg["top_k"],
-    ):
-        print(tok,end="",flush=True)
-        n += 1
-    elapsed = time.perf_counter() - start
-    #重要指标单次请求的平均生成吞吐率tok/s
-    print(f"\n\n{n} tokens in {elapsed:.2f}s ({n / elapsed:.1f} tok/s)")
+def _make_engine(cfg: dict) -> "Engine":
+    from src import Engine
 
-def run_batch(cfg:dict) -> None:
-    model_path = resolve_model_path(cfg["model"])
-    print(f"Loading {model_path} for continuous batching ...")
-    engine = Engine(
-        EngineConfig(
-            model=str(model_path),
-            prefix_backend=cfg["prefix_backend"],
-            max_num_seqs=cfg["max_num_seqs"],
-            max_num_batched_tokens=cfg["max_num_batched_tokens"],
-            mix_prefill_decode=cfg["mix_prefill_decode"],
-        )
-    )
+    options = cfg.copy()
+    for key in ("prompt", "max_new_tokens", "temperature", "top_p", "top_k"):
+        options.pop(key)
+    options["model"] = str(resolve_model_path(options["model"]))
+    print(f"Loading {options['model']} ...")
+    return Engine(EngineConfig(**options))
 
-    prompts = [
-        "Hello, my name is",
-        "Once upon a time",
-        "The capital of France is",
-        "In machine learning,",
-    ]
-    sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
-    t0 = time.perf_counter()
-    outs = engine.generate_batch(prompts, sp)
-    dt = time.perf_counter() - t0
-    for i, (prompt, text) in enumerate(zip(prompts, outs)):
-        print(f"\n[{i}] {prompt!r}\n    → {text!r}")
-    total_tok = sum(len(engine.tokenizer.encode(o)) for o in outs)
-    print(f"\n{len(prompts)} requests, ~{total_tok} toks in {dt:.2f}s")
-
+def generate(cfg: dict, batch: bool) -> None:
+    engine = _make_engine(cfg)
+    try:
+        if batch:
+            prompts = [
+                "Hello, my name is",
+                "Once upon a time",
+                "The capital of France is",
+                "In machine learning,",
+            ]
+            sampling = SamplingParams(
+                temperature=cfg["temperature"],
+                top_p=cfg["top_p"],
+                top_k=cfg["top_k"],
+                max_tokens=cfg["max_new_tokens"],
+            )
+            for prompt, text in zip(prompts, engine.generate_batch(prompts, sampling)):
+                print(f"\n>>> {prompt}\n{text}")
+        else:
+            print(cfg["prompt"], end="", flush=True)
+            for text in engine.generate(
+                cfg["prompt"],
+                max_new_tokens=cfg["max_new_tokens"],
+                temperature=cfg["temperature"],
+                top_p=cfg["top_p"],
+                top_k=cfg["top_k"],
+            ):
+                print(text, end="", flush=True)
+            print()
+    finally:
+        engine.destroy()
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="vllm-v2 Continuous Batching")
-    p.add_argument("--config",default=None,help="YAML 配置文件路径")
-    p.add_argument("--model",default=None)
-    p.add_argument("--prompt",default=None)
-    p.add_argument("--max-new-tokens",type=int,default=None)
-    p.add_argument("--temperature",type=float,default=None)
-    p.add_argument("--top-p",type=float,default=None)
+    p = argparse.ArgumentParser(
+        description="vllm-v3 FlashAttention + CUDA Graph + Continuous Batching"
+    )
+    p.add_argument("--config", default=None, help="YAML 配置文件路径")
+    p.add_argument("--model", default=None)
+    p.add_argument("--prompt", default=None)
+    p.add_argument("--max-new-tokens", type=int, default=None)
+    p.add_argument("--temperature", type=float, default=None)
+    p.add_argument("--top-p", type=float, default=None)
     p.add_argument("--top-k", type=int, default=None)
-    p.add_argument("--download", action="store_true")
-    p.add_argument("--list", action="store_true")
-    p.add_argument("--block-size", type=int, default=None)
+    cg_group = p.add_mutually_exclusive_group()
+    cg_group.add_argument("--cg", action="store_true", help="启用 Decode CUDA Graph")
+    cg_group.add_argument(
+        "--eager", action="store_true", help="强制 eager 模式（关闭 Decode CUDA Graph）"
+    )
+    compile_group = p.add_mutually_exclusive_group()
+    compile_group.add_argument("--compile", action="store_true", help="启用 prefill torch.compile")
+    compile_group.add_argument(
+        "--no-compile", action="store_true", help="关闭 prefill torch.compile"
+    )
+    p.add_argument(
+        "--compile-mode", choices=("default", "reduce-overhead", "max-autotune"), default=None
+    )
+    p.add_argument("--compile-dynamic", action="store_true", help="使用动态形状编译 prefill")
+    p.add_argument(
+        "--no-compile-dynamic",
+        action="store_true",
+        help="固定形状重放（仅离线固定长度；新长度会重编译）",
+    )
     p.add_argument("--prefix-backend", choices=("none", "hash"), default=None)
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--batch", action="store_true", help="运行批量推理演示")
+    p.add_argument("--zos", action="store_true", help="提前一步提交 decode，重叠 CPU 后处理")
+    p.add_argument(
+        "--download", action="store_true", help="下载 --model 指定模型，默认下载列表中全部模型"
+    )
+    p.add_argument("--list", action="store_true")
     args = p.parse_args()
 
-    if args.list:
-        print(f"Cache: {DEFAULT_CACHE_DIR}")
-        print(f"Models: {', '.join(s.local_name for s in QWEN3_REGISTRY)}")
-        return
-    if args.download:
-        print(f"Downloading to {DEFAULT_CACHE_DIR} ...")
-        download_models()
-        print("Done.")
+    if handle_hub_cli(args):
         return
 
     config_path = Path(args.config) if args.config else HERE / "config.yaml"
-    cfg = load_config(config_path,DEFAULTS)
+    cfg = load_config(config_path, DEFAULTS)
     merge_cli(
         cfg,
         args,
-        ("model", "prompt", "max_new_tokens", "temperature", "top_p", "top_k", "block_size", "prefix_backend", "max_num_seqs"),
+        (
+            "model",
+            "prompt",
+            "max_new_tokens",
+            "temperature",
+            "top_p",
+            "top_k",
+            "prefix_backend",
+            "max_num_seqs",
+        ),
     )
+    if args.cg:
+        cfg["enforce_eager"] = False
+    if args.zos:
+        cfg["enable_zos"] = True
+    if args.eager:
+        cfg["enforce_eager"] = True
+    if args.compile:
+        cfg["torch_compile"] = True
+    if args.no_compile:
+        cfg["torch_compile"] = False
+    if args.compile_mode:
+        cfg["compile_mode"] = args.compile_mode
+    if args.compile_dynamic:
+        cfg["compile_dynamic"] = True
+    if args.no_compile_dynamic:
+        cfg["compile_dynamic"] = False
 
-    if args.batch:
-        run_batch(cfg)
-    else:
-        run_single(cfg)
+    generate(cfg, args.batch)
+
 
 if __name__ == "__main__":
     main()
