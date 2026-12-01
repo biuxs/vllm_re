@@ -9,14 +9,21 @@ top_p: 0.95
 top_k: 20
 
 # --- 引擎 ---
-dtype: "auto"
-context_len: 2048
-
-# --- KV Cache ---
-block_size: 16
-prefix_backend: "hash"  
+enforce_eager: true   # true=eager（体验档默认）；false=启用 Decode CUDA Graph（性能档）
+torch_compile: false  # true=prefill 首 chunk 走 torch.compile（性能档）；false=不编译
+compile_mode: "reduce-overhead"  # default / reduce-overhead / max-autotune
+compile_dynamic: true   # true=符号形状（一次编译覆盖任意长度，在线服务推荐）；false=固定形状重放（新长度会重编译）
+dtype: "auto"           # 显式填 float16 / bfloat16 可覆盖；auto 通常落到 float16
+context_len: 4096
 
 # --- 调度器 ---
-max_num_seqs: 8
-max_num_batched_tokens: 4096
+max_num_seqs: 256
+max_num_batched_tokens: 8192
 mix_prefill_decode: true
+
+# --- KV Cache ---
+kvcache_block_size: 256  # FA2 paged 要求 256 的倍数
+prefix_backend: "hash"   # none / hash
+gpu_memory_utilization: 0.85  # 开 CG+compile 时可调低至 0.8，避免小显存 OOM
+num_kvcache_blocks: 0    # 0=自动计算
+enable_zos: false

@@ -1,41 +1,61 @@
 from __future__ import annotations
+
 import os
-from dataclasses import dataclass,field
-from transformers import AutoConfig,PretrainedConfig
-from typing import Literal
-import math
+from dataclasses import dataclass, field
+
+from transformers import AutoConfig, PretrainedConfig
+
+
 @dataclass
 class EngineConfig:
-    model: str # 模型路径，定位加载对应模型
-    context_len: int = 2048 # 最大上下文窗口
-    enforce_eager: bool = True # 执行eager,不适用CUDA Graph
-    dtype: str = "auto"
-    hf_config: PretrainedConfig = field(init=False)
-    prefix_backend: Literal["none", "hash"] = "hash"
-    block_size: int = 16
-    num_kv_blocks: int = 0  # 0 → 按 context_len 推导
+    """引擎配置：调度器 / 内存 / 算子 / 采样参数。"""
 
-    max_num_seqs: int = 8  # 最大请求数量
-    max_num_batched_tokens: int = 4096 # 单条batch最大token数
-    # True: decode + prefill chunk 同一步；False: 旧 Prefill-first
-    mix_prefill_decode: bool = True
+    #  模型 
+    model: str  # 本地模型路径
+
+    #  调度器 
+    context_len: int = 4096
+    max_num_seqs: int = 256
+    max_num_batched_tokens: int = 8192
+    mix_prefill_decode: bool = True  # True=decode优先混合调度，False=全prefill优先
+
+    #  内存 
+    kvcache_block_size: int = 256  # 必须是256的倍数（FA2 paged 约束）
+    gpu_memory_utilization: float = 0.9
+    num_kvcache_blocks: int = 0  # 0=自动按显存计算，>0=固定块数(基准测试用)
+    prefix_backend: str = "hash"  # 前缀缓存后端: none / hash
+
+    #  算子 
+    enforce_eager: bool = True  # False=启用 Decode CUDA Graph
+    torch_compile: bool = False  # True=prefill 首 chunk 走 torch.compile（全图编译，无 piecewise/静态 buffer copy）
+    compile_mode: str = "reduce-overhead"  # torch.compile mode: default / reduce-overhead / max-autotune
+    compile_dynamic: bool = True  # True=符号形状（一次编译覆盖任意长度，避免按长度重编译）；False=固定形状重放（仅离线固定长度，新长度会重编译 ~2-12s）
+    dtype: str = "auto"
+
+    #  运行时 
+    device: str = "cuda:0"
+    enable_zos: bool = False
+    hf_config: PretrainedConfig = field(init=False)
 
     def __post_init__(self) -> None:
-        # expanduser 路径中~替换为真实系统路径
         self.model = os.path.expanduser(self.model)
-        # 加载模型 config.json 返回 PretrainedConfig 对象
-        # trust_remote_code 允许加载模型自定义配置代码
-        self.hf_config = AutoConfig.from_pretrained(self.model,trust_remote_code=True)
-        if self.prefix_backend not in ("none", "hash", ):
+        if not os.path.isdir(self.model):
+            raise FileNotFoundError(
+                f"Model path not found: {self.model}. "
+                "Use a local directory (e.g. ~/huggingface/Qwen3-0.6B)."
+            )
+        if self.kvcache_block_size <= 0 or self.kvcache_block_size % 256 != 0:
+            raise ValueError("kvcache_block_size must be a positive multiple of 256 (FA2 paged)")
+        if self.prefix_backend not in ("none", "hash"):
             raise ValueError(
                 f"prefix_backend must be none|hash, got {self.prefix_backend!r}"
             )
-        if self.block_size <= 0:
-            raise ValueError("block_size must be > 0")
-        if self.max_num_seqs <= 0:
-            raise ValueError("max_num_seqs must be > 0")
-        if self.max_num_batched_tokens <= 0:
-            raise ValueError("max_num_batched_tokens must be > 0")
-        if self.num_kv_blocks <= 0:
-            pages = math.ceil(self.context_len / self.block_size)
-            self.num_kv_blocks = max(pages * self.max_num_seqs, pages + 8)
+        self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        self.context_len = min(
+            self.context_len,
+            getattr(self.hf_config, "max_position_embeddings", self.context_len),
+        )
+
+    @property
+    def block_size(self) -> int:
+        return self.kvcache_block_size
