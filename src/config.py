@@ -35,9 +35,29 @@ class EngineConfig:
     #  运行时 
     device: str = "cuda:0"
     enable_zos: bool = False
+
+    tp_size: int = 1
+    pp_size: int = 1
+    dp_size: int = 1
+    nccl_port: int = 29500
+    master_addr: str = "127.0.0.1"
+    master_port: int = 29500
+    device_ids: list[int] | None = None
+    nccl_ifname: str = ""
+    pp_layer_counts: list[int] | None = None
     hf_config: PretrainedConfig = field(init=False)
 
     def __post_init__(self) -> None:
+        if min(self.tp_size, self.pp_size, self.dp_size) < 1:
+            raise ValueError("tp_size / pp_size / dp_size must be >= 1")
+        if self.enable_zos and self.num_gpus != 1:
+            raise ValueError("ZOS currently supports one GPU")
+        if self.device_ids is not None and (
+            len(self.device_ids) != self.num_gpus
+            or len(set(self.device_ids)) != self.num_gpus
+            or any(device_id < 0 for device_id in self.device_ids)
+        ):
+            raise ValueError("device_ids must contain dp × tp × pp distinct non-negative GPU IDs")
         self.model = os.path.expanduser(self.model)
         if not os.path.isdir(self.model):
             raise FileNotFoundError(
@@ -51,10 +71,26 @@ class EngineConfig:
                 f"prefix_backend must be none|hash, got {self.prefix_backend!r}"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        if self.pp_layer_counts is not None and (
+            len(self.pp_layer_counts) != self.pp_size
+            or any(count <= 0 for count in self.pp_layer_counts)
+            or sum(self.pp_layer_counts) != self.hf_config.num_hidden_layers
+        ):
+            raise ValueError("pp_layer_counts must assign every model layer to a non-empty stage")
+        if self.pp_size > self.hf_config.num_hidden_layers:
+            raise ValueError("pp_size cannot exceed the number of model layers")
         self.context_len = min(
             self.context_len,
             getattr(self.hf_config, "max_position_embeddings", self.context_len),
         )
+
+    @property
+    def world_size(self) -> int:
+        return self.tp_size * self.pp_size
+
+    @property
+    def num_gpus(self) -> int:
+        return self.dp_size * self.world_size
 
     @property
     def block_size(self) -> int:

@@ -1,8 +1,5 @@
 import weakref
 
-import torch
-from transformers import PretrainedConfig
-
 from .block_manager import BlockManager
 from .prefix import PrefixBackend, make_prefix_index
 from .sequence import Sequence
@@ -11,92 +8,32 @@ from .sequence import Sequence
 class KVManager:
     def __init__(
         self,
-        hf_config: PretrainedConfig,
         *,
         num_blocks: int,
         block_size: int,
-        device: torch.device,
-        dtype: torch.dtype,
         prefix_backend: PrefixBackend = "hash",
     ) -> None:
         if num_blocks <= 0:
             raise ValueError(f"num_blocks must be > 0, got {num_blocks}")
 
         self.block_size = block_size
-        self.device = device
-        self.dtype = dtype
-        self.hf_config = hf_config
         self.prefix_backend: PrefixBackend = prefix_backend
         self.num_blocks_total = num_blocks
         self.blocks = BlockManager(num_blocks, block_size)
         self.index = make_prefix_index(prefix_backend)
 
-
-        owner = weakref.ref(self)# 让回收回调能访问管理器，同时避免强引用阻止旧 KV 池释放
+        owner = weakref.ref(self)
 
         def invalidate(bid):
-            manager = owner() # 通过弱引用取得仍存活的 KVManager
+            manager = owner()
             if manager is not None:
                 manager.index.invalidate(bid, manager.blocks)
 
-        self.blocks.on_evict = invalidate # 把索引清理挂到物理页驱逐时刻
-        self.kv_cache = self._alloc_pool(hf_config, num_blocks, block_size, device, dtype)
+        self.blocks.on_evict = invalidate
         self.last_num_cached_tokens = 0
 
-    @staticmethod
-    def _alloc_pool(
-        hf: PretrainedConfig,
-        num_blocks: int,
-        block_size: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        nkv = hf.num_key_value_heads  # 读取每层 KV 头数量，GQA 下可以少于 Q 头
-        hd = getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads)
-        layers = hf.num_hidden_layers
-        block_bytes = 2 * layers * block_size * nkv * hd * dtype.itemsize
-        kv = torch.empty(2, layers, num_blocks, block_size, nkv, hd, dtype=dtype, device=device)
-        print(
-            f"KV pool: {num_blocks} blocks × {block_size} tok "
-            f"({num_blocks * block_bytes / (1024**3):.2f} GiB)"
-        )
-        return kv
-
-    @staticmethod
-    def block_bytes(hf, block_size, dtype):
-        head_dim = getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads)
-        return (
-            2
-            * hf.num_hidden_layers
-            * block_size
-            * hf.num_key_value_heads
-            * head_dim
-            * dtype.itemsize
-        )
-
-    @classmethod
-    def auto_num_blocks(  # 按当前设备可用显存和保留空间估算 KV 页数
-        cls,
-        hf: PretrainedConfig,
-        *,
-        block_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        gpu_memory_utilization: float,
-        reserve_bytes: int = 0,
-    ) -> int:
-        torch.cuda.empty_cache()  # 释放 CUDA allocator 中当前未使用的缓存块，便于估算剩余显存
-        torch.cuda.synchronize(device)
-        block_bytes = cls.block_bytes(hf, block_size, dtype) # 一个物理Block在所有transformer层中存储 k/v所需要的字节数
-
-        free, total = torch.cuda.mem_get_info(device)  # 获取当前 CUDA 设备可用与总显存，单位字节
-        available = int(total * gpu_memory_utilization) - (total - free) # 从允许使用的显存总量中扣除已占用的字节
-
-        available -= reserve_bytes  # 进一步扣掉为 CUDA Graph 等运行开销保留的空间
-        return max(4, available // block_bytes)
-
     @property
-    def num_free(self) -> int: #空闲页数
+    def num_free(self) -> int:
         return self.blocks.num_free
 
     def _allocation(self, seq: Sequence, token_budget: int | None):
@@ -155,13 +92,15 @@ class KVManager:
         if publish and n_full > 0 and self.prefix_backend != "none":
             self.index.publish(seq, n_full, self.blocks)
 
-        self.index.release_seq(seq.seq_id)
-
         published = set(seq.block_table[:n_full]) if n_full > 0 else set()
         for bid in list(seq.block_table):
             keep = bid in published and self.prefix_backend != "none"
 
-            if not keep and self.prefix_backend == "hash":
+            if (
+                not keep
+                and self.prefix_backend == "hash"
+                and self.blocks.blocks[bid].ref_count == 1
+            ):
                 self.index.invalidate(bid, self.blocks)
             self.blocks.release_to_cached_or_free(bid, keep_cached=keep)
 

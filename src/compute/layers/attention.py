@@ -7,7 +7,7 @@ from torch import nn
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 
-from ...data.kv_ops import store_kvcache
+from ..kv_ops import store_kvcache
 
 
 class AttnInputs(NamedTuple):
@@ -69,10 +69,15 @@ def attention(
     )
     q = q.contiguous().view(-1, num_qo_heads, head_dim)
     if is_prefill:
-        o = flash_attn_varlen_func( # 用累计长度分隔不同请求，再通过页表读取每条请求的 KV
+        if block_tables is not None:
+            k, v = k_cache, v_cache
+        else:
+            k = k.contiguous().view(-1, num_kv_heads, head_dim)
+            v = v.contiguous().view(-1, num_kv_heads, head_dim)
+        o = flash_attn_varlen_func(
             q,
-            k_cache,
-            v_cache,
+            k,
+            v,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
