@@ -27,3 +27,14 @@ prefix_backend: "hash"   # none / hash
 gpu_memory_utilization: 0.85  # 开 CG+compile 时可调低至 0.8，避免小显存 OOM
 num_kvcache_blocks: 0    # 0=自动计算
 enable_zos: false
+
+# --- 多卡并行 ---
+tp_size: 1
+pp_size: 1
+dp_size: 1
+pp_layer_counts: null
+device_ids: null
+nccl_port: 29500
+master_addr: "127.0.0.1"
+master_port: 29500
+nccl_ifname: ""
