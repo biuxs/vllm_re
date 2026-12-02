@@ -1,5 +1,5 @@
 # vllm_re
-> 以 Qwen3 为基准，从零实现自回归推理，支持分页 KV 缓存、哈希前缀复用、Continuous Batching 和 Chunked Prefill。
+> 以 Qwen3 为基准，从零实现自回归推理。v3 在分页 KV、哈希前缀复用、Continuous Batching 和 Chunked Prefill 之上，加入 Paged FlashAttention、融合算子、Decode CUDA Graph、Prefill `torch.compile` 与 ZOS 异步调度。
 
 ## 性能对比
 
@@ -53,32 +53,74 @@
 
 Chunked Prefill 的目标是避免长 Prompt 一次占满整个调度步，从而降低在途 Decode 请求的卡顿；较小的 token budget 会让长请求分成更多 chunk，因此它自己的 TTFT 会升高。这是延迟隔离策略，不是所有请求延迟同时下降。
 
+### v2 → v3：Paged FlashAttention、CUDA Graph 与异步调度
+
+v2 基线为标签 `v2`（`cbb97d2`），v3 基线为 `fdb9118`，即本次计划标记为 `v3` 的 `origin/main`。实际基准工作树分别固定在 `541a5c5` 和 `6ac35a7`；它们与对应基线的可执行源码一致，提交差异仅为文档整理。
+
+测试于 2026-12-02 在 同一张 NVIDIA GeForce RTX 3090 24 GiB（物理 GPU 4）上顺序执行。环境为 Python 3.12.15、PyTorch 2.9.1+cu128、FP16、Transformers 5.22.2、FlashAttention 2.8.3 和 FlashInfer 0.7.3。模型统一为 Qwen3-0.6B，关闭前缀复用，使用 greedy、`ignore_eos=True`、`context_len=4096`、`block_size=256`、384 个 KV blocks、`max_num_seqs=32` 和 512-token budget。v2 使用 eager；v3 开启 Decode CUDA Graph、Prefill compile 和 ZOS。每个完整负载预热 2 次、实测 3 次取中位数，排除模型加载、tokenization 和预热。
+
+下表中的场景名沿用 `bench/compare.py`；它们都是包含 Prefill、Decode 和结果提交的完整请求，并非只测 Decode kernel。
+
+| 完整请求场景（并发 × 输入 × 输出） | v2 吞吐 | v3 吞吐 | v3 / v2 | 吞吐提升 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 128 × 128 | 22.73 tok/s | **190.98 tok/s** | **8.40×** | **+740.1%** |
+| 8 × 128 × 128 | 48.92 tok/s | **1,472.16 tok/s** | **30.09×** | **+2,909.5%** |
+| 32 × 128 × 128 | 103.42 tok/s | **4,141.06 tok/s** | **40.04×** | **+3,904.1%** |
+| 8 × 2048 × 128 | 28.62 tok/s | **508.73 tok/s** | **17.78×** | **+1,677.5%** |
+
+| 完整请求场景 | v2 TTFT P50 | v3 TTFT P50 | TTFT 下降 | v2 TPOT P50 | v3 TPOT P50 | TPOT 下降 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 × 128 × 128 | 32.60 ms | **6.27 ms** | **80.8%** | 44.08 ms | **5.22 ms** | **88.2%** |
+| 8 × 128 × 128 | 266.68 ms | **31.25 ms** | **88.3%** | 161.48 ms | **5.28 ms** | **96.7%** |
+| 32 × 128 × 128 | 2,005.93 ms | **89.45 ms** | **95.5%** | 283.54 ms | **7.01 ms** | **97.5%** |
+| 8 × 2048 × 128 | 3,733.05 ms | **520.40 ms** | **86.1%** | 242.31 ms | **11.20 ms** | **95.4%** |
+
+固定输出 token 数下，端到端完成时间降幅与吞吐提升互为对应。短输入并发从 1 增至 32 时，v3 能将分页 Attention、融合算子和整段 Decode Graph 的固定开销摊薄，因此相对收益扩大；输入增至 2048 token 后 Prefill 占比提高，整体提升回落到 17.78×，但 TTFT 和 TPOT 仍分别下降 86.1% 与 95.4%。四个场景均无抢占，且每个版本内部 3 次 greedy 输出哈希保持稳定；跨版本不要求浮点路径逐 token 位相同。
+
+#### v3 纯 Decode 模式拆解
+
+参考 `bench/README.md` 的 `decode` 口径，先完成 128-token Prefill 并生成首 token，再统计 batch=1 后续 127 个 token。每种模式独立创建引擎，预热 2 次、实测 3 次取中位数：
+
+| 模式 | Decode 吞吐 | 平均 Decode 步时 | 相对 eager |
+| --- | ---: | ---: | ---: |
+| eager | 60.24 tok/s | 16.601 ms | 1.00× |
+| graph | **433.15 tok/s** | **2.309 ms** | **7.19×** |
+| compile | 433.43 tok/s | 2.307 ms | 7.20× |
+| zos | **443.44 tok/s** | **2.255 ms** | **7.36×** |
+
+CUDA Graph 是单请求纯 Decode 的主要增益来源。`torch.compile` 面向 Prefill，因此纯 Decode 与 graph 基本持平；ZOS 在 compile 基础上再将步时降低约 2.3%。一次将 batch 1/8/32 和四种模式全部串行建毁的长流程曾在 batch=8 compile 阶段出现 CUDA illegal memory access，但独立进程复测成功，未将失败样本计入表格；这说明当前结果适合作为性能基线，长时间、多配置连续切换的稳定性仍需单独做 soak test。
+
+测试环境 为共享、非独占环境，测试期间 GPU 利用率会受到其他任务影响，所以绝对吞吐不是独占 3090 的上限。相对提升量来自同一物理 GPU、相同模型和相同 token 负载，仍应在独占卡上复测后再作为发布 SLA。
+
 ## 项目结构
 
 ```
 vllm_re/
-├── run.py                        # CLI 入口
-├── config.yaml                   # 默认推理参数
-├── .gitignore                    # 忽略 __pycache__ / *.pyc 等
+├── run.py                         # CLI 入口
+├── config.yaml                    # 默认推理参数
+├── bench/                         # 算子、E2E、Decode、Mixed、对照与 profiling
+├── docs/                          # v2/v3 设计与实测文档
 ├── src/
-│   ├── config.py                 # 模型配置
-│   ├── model_hub.py              # 模型注册表
-│   ├── engine/
-│   │   ├── engine.py             # 请求入口与 step 循环
-│   │   ├── scheduler.py          # Continuous Batching / Chunked Prefill
-│   │   └── model_runner.py       # Prefill 与批量 Decode 执行
-│   ├── model.py                  # Qwen3 骨架
-│   ├── model_loader.py           # safetensors 权重装载
-│   ├── sampler.py                # 采样策略
-│   ├── kv/                       # 物理页分配、回收与前缀索引
-│   ├── pagedattention/           # KV 槽位映射与按页读写
-│   └── layers/                   # 算子层
-│       ├── attention.py          #   手写 GQA + 因果掩码
-│       ├── activation.py         #   SiluAndMul
-│       ├── layernorm.py          #   RMSNorm
-│       └── rotary.py             #   RoPE 位置编码
+│   ├── config.py                  # 调度、KV、Graph、compile 与 ZOS 配置
+│   ├── control/
+│   │   ├── engine.py              # 请求入口、step 与生命周期
+│   │   ├── scheduler.py           # Continuous Batching / Chunked Prefill
+│   │   └── async_decode.py        # ZOS：Decode 提交与 CPU 后处理重叠
+│   ├── data/
+│   │   ├── batch.py               # 统一 Prefill / Decode batch 与持久化输入
+│   │   ├── block_manager.py       # 物理 KV 页分配、回收
+│   │   ├── manager.py             # KV 生命周期与前缀命中
+│   │   └── prefix/                # hash / noop 前缀索引
+│   └── compute/
+│       ├── executor.py            # 计算入口与 KV 初始化
+│       ├── model_runner.py        # Prefill、Decode Graph 与采样
+│       ├── cuda_graph.py          # Decode CUDA Graph 捕获/重放
+│       ├── decode_inputs.py       # 固定地址 Decode 输入缓冲区
+│       ├── sampler.py             # 融合采样与异步回读
+│       ├── models/                # Qwen3 模型与权重装载
+│       └── layers/                # Paged Attention、RMSNorm、RoPE、SwiGLU 等
 └── utils/
-    └── run_utils.py              # 配置加载与 CLI 参数合并
+    └── run_utils.py               # 配置加载与 CLI 参数合并
 ```
 
 ### 自回归执行流
@@ -89,12 +131,13 @@ Engine.add_request()
 
 Engine.step()
   ├─ Scheduler.schedule()
-  │   ├─ Decode-first 动态组 batch
-  │   └─ 按 token budget 调度 Prefill chunk
-  ├─ ModelRunner.run()
-  │   ├─ Decode 请求组成真实张量 batch
-  │   └─ Prefill 请求逐条执行
-  ├─ Attention 写入新 K/V，并按 block table 读取历史 K/V
+  │   ├─ Decode-first 动态选择请求
+  │   └─ 在剩余 token budget 中调度 Prefill chunk
+  ├─ Batch 构建统一的 token、position、slot 和 block table
+  ├─ ModelExecutor → ModelRunner
+  │   ├─ Prefill：FlashAttention varlen + 可选 torch.compile
+  │   └─ Decode：Paged FlashAttention + 可选 CUDA Graph
+  ├─ 融合 Sampler 生成 token；ZOS 可与 CPU 后处理重叠
   └─ Scheduler.postprocess()
       ├─ 更新 num_computed_tokens
       ├─ 仅在最后一个 Prefill chunk 采样
@@ -109,19 +152,19 @@ Engine.step()
 Qwen3ForCausalLM          # 表征与词表投影分离
 └── Qwen3Model
     ├── embed_tokens      # nn.Embedding(vocab, hidden)
-    ├── rotary_emd        # 各层共享的 RoPE
     ├── layers            # num_hidden_layers × Qwen3DecoderLayer
     │   └── Qwen3DecoderLayer
-    │       ├── input_layernorm       # RMSNorm
+    │       ├── input_layernorm       # 融合 RMSNorm
     │       ├── self_attn
     │       │   ├── qkv_proj          # 融合 QKV
-    │       │   ├── q_norm / k_norm   # QK-Norm（Qwen3 特有）
-    │       │   ├── Attention         # 手写 GQA + 因果掩码
+    │       │   ├── q_norm / k_norm / RoPE 融合
+    │       │   ├── Prefill           # FlashAttention varlen
+    │       │   ├── Decode            # Paged FlashAttention
     │       │   └── o_proj
     │       ├── post_attention_layernorm
     │       └── mlp
     │           ├── gate_proj / up_proj / down_proj
-    │           └── act_fn            # SiluAndMul（SwiGLU）
+    │           └── act_fn            # 融合 SiLU-and-Mul（SwiGLU）
     └── norm             # 最终 RMSNorm
 ```
 
@@ -134,9 +177,16 @@ python run.py --download
 # 推理（默认从 config.yaml 读取参数）
 python run.py --model Qwen3-0.6B --prompt "Hello, my name is"
 
+# 启用 v3 完整优化路径
+python run.py --model Qwen3-0.6B --prompt "Hello, my name is" --cg --compile --zos --temperature 0
+
 # Continuous Batching 批量推理演示
 python run.py --batch
 
 # 列出可用模型
 python run.py --list
+
+# 端到端与纯 Decode 基准
+python bench/run.py e2e --model "$MODEL" --batches 1 8 32 --prompt-lengths 128 1024
+python bench/run.py decode --model "$MODEL" --batches 1 8 32 --prompt-lengths 128 --output-tokens 128
 ```
