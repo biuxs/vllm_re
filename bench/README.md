@@ -1,6 +1,6 @@
 # 从算子到单卡吞吐
 
-按算子、执行路径、系统三个层次观察 V3。所有命令在 `vllm-v3/` 中执行；先在仓库根目录激活 `.venv`，并设置 `MODEL` 为本地 Qwen3 权重目录。
+按算子、执行路径、系统三个层次观察 V3。先在仓库根目录激活 `.venv`，并设置 `MODEL` 为本地 Qwen3 权重目录。
 
 ```bash
 python run.py --model "$MODEL" --cg --compile --zos --temperature 0
@@ -79,6 +79,6 @@ python bench/run.py reference --model "$MODEL" \
   --dtypes float16 bfloat16 --out bench/out/reference.json
 ```
 
-`profile.json` 保存算子统计，`profile.trace.json` 可在 Perfetto 中打开。先用普通实验获取时间，再用 trace 观察 GEMM、Attention、回读和 GPU 空隙。ZOS 的执行过程见 [ZOS 调度](../docs/11-ZOS异步调度.md)。
+`profile.json` 保存算子统计，`profile.trace.json` 可在 Perfetto 中打开。先用普通实验获取时间，再用 trace 观察 GEMM、Attention、回读和 GPU 空隙。ZOS 的执行过程见 [ZOS 调度](../docs/v3-ZOS异步调度.md)。
 
 入口由 `run.py` 统一分发；`workloads.py` 负责请求负载，`common.py` 负责计时与结果，专题文件分别对应表中的实验。`out/` 保存本地运行结果，可以直接删除。课程图的数据与生成脚本放在 `docs/figures/`。
