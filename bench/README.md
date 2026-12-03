@@ -69,6 +69,8 @@ uv pip install --python ../.venv-vllm/bin/python vllm==0.32.0
 
 官方对照固定 FP16 权重与 KV、256-token block、512-token 预算、4096 上下文、Graph 与异步调度。两边回放相同 token IDs 和到达规则。`--cases` 选择完整生成负载；该实验的 decode1 / decode8 名称表示短 prompt 生成场景，统计包含 prefill。前缀专题用 `--cases prefix128 --prefix hash`。
 
+主 README 中 RTX 5090 D v2 的对照使用 `--cases decode8 --max-seqs 256 --warmup 5 --repeats 5 --prefix none --temperature 0`。按 v3 → vLLM → vLLM → v3 分别启动四个进程，每次使用不同的 `--out` 路径。对每个实现合并 10 轮结果，从 `samples` 提取每轮的 `output_token_s` 后取中位数。TTFT 和 TPOT 先对每轮的请求数组取中位数，再对 10 轮取中位数。`compare` 输出的 `ttft_p50_ms` 和 `tpot_p50_ms` 是单次进程合并该次运行的所有请求后计算的 p50。
+
 加载计时覆盖模型构造、checkpoint 读取、权重映射和设备迁移。tokenizer、KV 池和 Graph 捕获单独留在引擎初始化阶段。重复加载时，文件可由 OS 页缓存提供。
 
 ## 观察时间线
@@ -79,6 +81,6 @@ python bench/run.py reference --model "$MODEL" \
   --dtypes float16 bfloat16 --out bench/out/reference.json
 ```
 
-`profile.json` 保存算子统计，`profile.trace.json` 可在 Perfetto 中打开。先用普通实验获取时间，再用 trace 观察 GEMM、Attention、回读和 GPU 空隙。ZOS 的执行过程见 [ZOS 调度](../docs/v3-ZOS异步调度.md)。
+`profile.json` 保存算子统计，`profile.trace.json` 可在 Perfetto 中打开。先用普通实验获取时间，再用 trace 观察 GEMM、Attention、回读和 GPU 空隙。ZOS 的实现见 [异步解码模块](../src/control/async_decode.py)。
 
-入口由 `run.py` 统一分发；`workloads.py` 负责请求负载，`common.py` 负责计时与结果，专题文件分别对应表中的实验。`out/` 保存本地运行结果，可以直接删除。课程图的数据与生成脚本放在 `docs/figures/`。
+入口由 `run.py` 统一分发。`workloads.py` 负责请求负载，`common.py` 负责计时与结果，各专题文件对应表中的实验。`out/` 保存本地运行结果。

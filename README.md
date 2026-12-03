@@ -21,7 +21,7 @@
 
 ### v1 → v2：Continuous Batching
 
-`v1` 标签（`9e33be5`）一次只能执行一个请求；当前 v2 工作树基于 `v2` 标签，由 Scheduler 每轮动态组成 Decode batch，并在剩余 token budget 中调度 Prefill chunk。
+`v1` 标签（`9e33be5`）一次只能执行一个请求。从 v2 开始，Scheduler 每轮动态组成 Decode batch，并利用剩余 token budget 调度 Prefill chunk。
 
 测试使用同一块 RTX 3050 Ti Laptop GPU、Qwen3-0.6B、PyTorch 2.14.1+cu126、BF16、eager 模式和贪心解码。关闭 EOS 提前结束和前缀复用，固定 `block_size=16`、`context_len=512`、`num_kv_blocks=96`。预热后每项重复 3 次取中位数，排除模型加载时间。4 个请求视为同时到达；v1 按接口能力串行执行，v2 同时加入调度器。
 
@@ -55,9 +55,9 @@ Chunked Prefill 的目标是避免长 Prompt 一次占满整个调度步，从�
 
 ### v2 → v3：Paged FlashAttention、CUDA Graph 与异步调度
 
-v2 基线为标签 `v2`（`cbb97d2`），v3 基线为标签 `v3`（`fdb9118`）。实际基准工作树分别固定在 `541a5c5` 和 `6ac35a7`；它们与对应基线的可执行源码一致，提交差异仅为文档整理。
+本节 3090 完整请求对照实际使用 v2 提交 `541a5c5` 和 v3 提交 `6ac35a7`。两者的 Python 源码分别与 v2 基线 `cbb97d2` 和 v3 基线 `fdb9118` 一致。
 
-测试于 2026-12-02 在 同一张 NVIDIA GeForce RTX 3090 24 GiB（物理 GPU 4）上顺序执行。环境为 Python 3.12.15、PyTorch 2.9.1+cu128、FP16、Transformers 5.22.2、FlashAttention 2.8.3 和 FlashInfer 0.7.3。模型统一为 Qwen3-0.6B，关闭前缀复用，使用 greedy、`ignore_eos=True`、`context_len=4096`、`block_size=256`、384 个 KV blocks、`max_num_seqs=32` 和 512-token budget。v2 使用 eager；v3 开启 Decode CUDA Graph、Prefill compile 和 ZOS。每个完整负载预热 2 次、实测 3 次取中位数，排除模型加载、tokenization 和预热。
+测试于 2026-12-02 在同一张 NVIDIA GeForce RTX 3090 24 GiB（物理 GPU 4）上顺序执行。环境为 Python 3.12.15、PyTorch 2.9.1+cu128、FP16、Transformers 5.22.2、FlashAttention 2.8.3 和 FlashInfer 0.7.3。模型统一为 Qwen3-0.6B，关闭前缀复用，使用 greedy、`ignore_eos=True`、`context_len=4096`、`block_size=256`、384 个 KV blocks、`max_num_seqs=32` 和 512-token budget。v2 使用 eager，v3 开启 Decode CUDA Graph、Prefill compile 和 ZOS。每个完整负载预热 2 次、实测 3 次取中位数，排除模型加载、tokenization 和预热。
 
 下表中的场景名沿用 `bench/compare.py`；它们都是包含 Prefill、Decode 和结果提交的完整请求，并非只测 Decode kernel。
 
@@ -78,11 +78,23 @@ v2 基线为标签 `v2`（`cbb97d2`），v3 基线为标签 `v3`（`fdb9118`）�
 
 
 
-收益包含整个执行路径的变化：被测 v2 使用逐请求 gather、手写 FP32 注意力计算和 eager 执行，v3 使用 Paged FlashAttention、融合算子、Decode Graph、Prefill compile 和 ZOS。
+表中倍率衡量整条执行路径的变化。被测 v2 使用逐请求 gather、手写 FP32 注意力计算和 eager 执行，v3 使用 Paged FlashAttention、融合算子、Decode Graph、Prefill compile 和 ZOS。
+
+#### Attention / KV 读取路径正式消融（RTX 3090）
+
+在同一张 RTX 3090（物理 GPU 7）上按 ABBA 顺序比较单层 Decode 的不同 KV 读取路径。测试使用 Qwen3-0.6B 的 FP16 张量形状（`num_qo_heads=16`、`num_kv_heads=8`、`head_dim=128`、`block_size=256`），固定同一份 Q/K/V 和非连续物理页表。预热 20 次，每个路径交替采样 60 次，取 CUDA event 耗时的中位数。运行环境为 PyTorch 2.9.1+cu128 和 FlashAttention 2.8.3。微基准中的 v2 路径复现逐请求 gather、FP32 Attention 和 batch 拼接，v3 路径使用分页 FlashAttention 直读。
+
+| 批大小 × 历史 KV 长度 | v2 路径 | v3 分页直读 | 加速比（v2 耗时 / v3 耗时） | 仅 gather 耗时 | 加速比（gather + FlashAttention 耗时 / 分页直读耗时） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 256 | 477.09 μs | **62.46 μs** | **7.64×** | 224.26 μs | 4.26× |
+| 8 × 2048 | 3,380.16 μs | **136.14 μs** | **24.83×** | 418.19 μs | 3.84× |
+| 32 × 4096 | 15,535.10 μs | **789.50 μs** | **19.68×** | 2,441.22 μs | 4.65× |
+
+12 组测试覆盖批大小 1/8/32、历史长度 256/1024/2048/4096 token。分页直读相对微基准的 v2 路径加速 **7.47–149.48×**，差异包含逐请求循环、kernel 提交与 FP32 Attention 计算。在同一 FlashAttention 库内，分页直读相对「先 gather 成连续 KV 再做 FlashAttention」加速 **3.81–4.76×**，仅 gather 的耗时中位数为 **224–2,441 μs**。两条路径使用的 FlashAttention kernel 不同，倍率合计了 KV 重组与 kernel 执行的差异。计时范围为单层读取与 Attention 计算，排除 KV 写入、模型层间调度和采样。
 
 #### v3 纯 Decode 模式拆解
 
-参考 `bench/README.md` 的 `decode` 口径，先完成 128-token Prefill 并生成首 token，再统计 batch=1 后续 127 个 token。每种模式独立创建引擎，预热 2 次、实测 3 次取中位数：
+使用 RTX 3090、Qwen3-0.6B FP16、单请求 greedy，输入输出各 128 token。按 [`decode` 基准口径](bench/README.md#比较执行模式)，先完成 Prefill 并生成首 token，再计后续 127 步。每种模式独立创建引擎，预热 2 次、实测 3 次取中位数。
 
 | 模式 | Decode 吞吐 | 平均 Decode 步时 | 相对 eager |
 | --- | ---: | ---: | ---: |
@@ -93,20 +105,22 @@ v2 基线为标签 `v2`（`cbb97d2`），v3 基线为标签 `v3`（`fdb9118`）�
 
 CUDA Graph 是单请求纯 Decode 的主要增益来源。`torch.compile` 面向 Prefill，因此纯 Decode 与 graph 基本持平；ZOS 在 compile 基础上再将步时降低约 2.3%。一次将 batch 1/8/32 和四种模式全部串行建毁的长流程曾在 batch=8 compile 阶段出现 CUDA illegal memory access，但独立进程复测成功，未将失败样本计入表格；这说明当前结果适合作为性能基线，长时间、多配置连续切换的稳定性仍需单独做 soak test。
 
-测试环境为共享、非独占环境，测试期间 GPU 利用率会受到其他任务影响，所以绝对吞吐不是独占 3090 的上限。v2/v3 使用同一物理 GPU、相同模型及输入/输出长度；输入 token IDs 的差异和其他限制见上文，不据此承诺发布 SLA。
+3090 测试在共享 GPU 环境中完成，其他任务可能影响绝对吞吐。v2/v3 完整请求对照对齐了物理 GPU、模型及输入输出长度。两边输入 token IDs 是否逐项相同未核实。
 
 ### v3 对照官方 vLLM 0.32.0：RTX 5090 D v2 实测
 
-在 RTX 5090 D v2 上完成的 v3 与官方 vLLM 0.32.0 对照实验。
+本节记录离线引擎对照，v3 使用当次测试的代码快照。双端运行方式见 [官方对照基准](bench/README.md#模型加载与官方对照)。
 
 测试条件：单张 RTX 5090 D v2 24GB、Qwen3-0.6B、FP16 权重/KV、TP=1，8 并发，输入和输出各 128 token；4096 上下文上限、256 请求上限、512 token/轮、256 token/页、384 物理页。双方开启 Graph、编译与异步调度，关闭前缀复用，使用相同 token IDs、到达规则、固定有效输出长度和 `ignore_eos`。计时包含 Prefill、Decode 和结果提交，排除初始化、预热、tokenizer 和 HTTP。
 
-贪心负载按 v3→官方→官方→v3 的进程顺序测量，每进程预热 5 次、实测 5 次，每实现合并 10 个样本；表中吞吐取样本中位数，延迟取每个样本的请求中位数后再汇总。
+双方用同一计时循环测量引擎侧首 token 延迟（TTFT）。对每条请求，从调用 `adapter.add()` 前开始计时，到 `adapter.step()` 返回后首次观察到该请求的输出 token 为止，使用墙钟时间，包含引擎内排队、调度、Prefill 和首 token 输出。
+
+贪心负载按 v3 → 官方 → 官方 → v3 的进程顺序测量，每个进程预热 5 轮、实测 5 轮，每个实现得到 10 轮样本。表中吞吐取 10 轮的中位数。对 TTFT 和 TPOT，先取每轮 8 条请求的中位数，再取这 10 个逐轮中位数的中位数。
 
 | 贪心完整请求指标 | 官方 vLLM 0.32.0 | 本项目 v3 | 相对变化 |
 | --- | ---: | ---: | ---: |
 | 输出吞吐 | 3,519.20 tok/s | 4,101.41 tok/s | +16.5% |
-| TTFT | 24.06 ms | 7.43 ms | −69.1% |
+| 引擎侧首 token 延迟（逐轮 p50 的中位数） | 24.06 ms | 7.43 ms | −69.1% |
 | TPOT | 2.069 ms | 1.885 ms | −8.9% |
 
 在上述 8 并发贪心完整请求条件下，v3 相比官方 vLLM 0.32.0 的输出吞吐提高 **16.5%**，TTFT 下降 **69.1%**，TPOT 下降 **8.9%**。
