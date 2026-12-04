@@ -17,7 +17,6 @@ OPERATIONS = [
     "add_rmsnorm",
     "silu",
     "rope",
-    "qk_norm_rope",
     "kv_write",
     "attention",
     "mlp",
@@ -96,12 +95,12 @@ def run(args):
     from src.compute.layers.attention import AttnInputs, AttnMetadata, Attention, attention_context
     from src.compute.layers.layernorm import RMSNorm
     from src.compute.layers.ops import rotary_embedding, silu_and_mul
-    from src.compute.layers.qk_norm_rope import qk_norm_rope
-    from src.compute.models.loader import skip_param_init
+    from src.compute.models.loader import init_context
     from src.compute.models.qwen3 import Qwen3MLP
     from src.compute.sampler import Sampler
-    from src.data import Batch, Sequence
-    from src.data.kv_ops import store_kvcache
+    from src.compute.batch import Batch
+    from src.data import ScheduledBatch, Sequence
+    from src.compute.kv_ops import store_kvcache
 
     setup()
     report = Report(args)
@@ -149,7 +148,7 @@ def run(args):
                     lambda: F.silu(gu[:, :inter]) * gu[:, inter:],
                     lambda: silu_and_mul(gu),
                 )
-            elif name in ("rope", "qk_norm_rope"):
+            elif name == "rope":
                 q = torch.randn(n, qh, d, device="cuda", dtype=dtype)
                 k = torch.randn(n, kh, d, device="cuda", dtype=dtype)
                 w = torch.ones(d, device="cuda", dtype=dtype)
@@ -163,12 +162,8 @@ def run(args):
                     c, s = angles.cos()[:, None], angles.sin()[:, None]
                     return torch.cat([a * c - b * s, b * c + a * s], -1).to(dtype)
 
-                if name == "rope":
-                    reference = lambda: (rotate(q), rotate(k))
-                    actual = lambda: rotary_embedding(q, k, pos, cache, d)
-                else:
-                    reference = lambda: (rotate(norm(q, w)), rotate(norm(k, w)))
-                    actual = lambda: qk_norm_rope(q, k, w, w, pos, cache, 1e-6)
+                reference = lambda: (rotate(q), rotate(k))
+                actual = lambda: rotary_embedding(q, k, pos, cache, d)
                 compare(report, args, name, shape, reference, actual)
             elif name == "kv_write":
                 k = torch.randn(n, kh, d, device="cuda", dtype=dtype)
@@ -236,10 +231,10 @@ def run(args):
                     paged,
                 )
             elif name in ("mlp", "lm_head"):
-                with skip_param_init():
+                with init_context(dtype):
                     layer = (
                         (
-                            Qwen3MLP(h, inter)
+                            Qwen3MLP(hf)
                             if name == "mlp"
                             else torch.nn.Linear(h, hf.vocab_size, bias=False)
                         )
@@ -330,6 +325,7 @@ def run(args):
                     max_blocks=16,
                     vocab_size=hf.vocab_size,
                     device=torch.device("cuda"),
+                    block_size=256,
                 )
 
                 def reference_inputs():
@@ -343,11 +339,11 @@ def run(args):
                     )
 
                 def actual_inputs():
-                    batch.build_decode(seqs)
+                    batch.build_decode(ScheduledBatch(decodes=seqs).to_wire().decodes)
                     return (
-                        batch.decode.input_ids,
-                        batch.decode.positions,
-                        batch.decode.slot_mapping,
+                        batch.input_ids[:n],
+                        batch.positions[:n],
+                        batch.slot_mapping[:n],
                     )
 
                 compare(

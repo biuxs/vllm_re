@@ -48,6 +48,3 @@ class HashPrefixIndex:
         block = pool.blocks[block_id]
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
-
-    def release_seq(self, seq_id: int) -> None:
-        return
