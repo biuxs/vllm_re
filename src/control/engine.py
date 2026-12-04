@@ -1,56 +1,42 @@
-import gc
+from __future__ import annotations
+
 import warnings
 from collections.abc import Iterator
 from dataclasses import replace
-import torch
-from tokenizers.decoders import DecodeStream
-from transformers import AutoTokenizer, GenerationConfig
 
-from ..compute.executor import ModelExecutor
+import torch
+from transformers import AutoTokenizer
+
 from ..config import EngineConfig
-from ..data import Sequence
+from ..data import Sequence, SequenceStatus
 from ..sampling_params import SamplingParams
-from .scheduler import Scheduler
+from .client import InprocClient, make_client
 
 
 class Engine:
-
-    _MAX_IDLE_STEPS = 1024
-
-
-
-    def __init__(self,config:EngineConfig) -> None:
+    def __init__(self,config:EngineConfig,executor=None) -> None:
         self.config = config
         self.device = torch.device(config.device)
-        torch.cuda.set_device(self.device)
         self.dtype = self._resolve_dtype()
          # 禁用 BF16 matmul 的低精度 reduction，保证矩阵乘累加精度。
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False        
         # 1 加载模型分词器 即 tokenizer.json tokenizer_config_json
         # 2 分词器负责将prompt转成token_id给模型，模型输出token_id转回文本
         # 3 trust_remote_code 允许加载模型自定义配置代码
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            config.model,trust_remote_code=True
-        )
-
-        # 1 pad_token 填充token 做batch批量处理的时候，不同长度输入要补齐到相同长度，就用pad_token补充
-        # 2 很多大模型原生没有自定义pad_token 就用eos_token代替
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer = self._load_tokenizer()
         self.eos_token_id = int(self.tokenizer.eos_token_id)
-        eos = GenerationConfig.from_pretrained(config.model, local_files_only=True).eos_token_id
-        self.eos_token_ids = frozenset([eos] if isinstance(eos, int) else eos)
         self.context_len = config.context_len
         self.block_size = config.block_size
 
-        self.executor = ModelExecutor(config, self.device, self.dtype)
-        self._idle_steps = 0
-        self._init_kv()
-        self.async_decode = None
-        if config.enable_zos:
-            from .async_decode import AsyncDecode
+        self._client = make_client(
+            config,
+            eos_token_id=self.eos_token_id,
+            device=self.device,
+            dtype=self.dtype,
+            executor=executor,
+        )
 
-            self.async_decode = AsyncDecode(self)
+        self._seqs:dict[int,Sequence] = {}
 
     def _load_tokenizer(self):
         """加载 tokenizer，并确保 pad_token 可用。"""
@@ -60,39 +46,6 @@ class Engine:
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         return tokenizer
-
-    def _build_scheduler(self) -> Scheduler:
-        return Scheduler(
-            self.kv,
-            max_num_seqs=self.config.max_num_seqs,
-            max_num_batched_tokens=self.config.max_num_batched_tokens,
-            eos_token_id=self.eos_token_ids,
-            mix_prefill_decode=self.config.mix_prefill_decode,
-        )
-
-
-    def _init_kv(self) -> None:
-        self.kv = self.executor.init_kv()
-        # 请求调度器，请求排队，资源判断，状态更新
-        self.scheduler = self._build_scheduler()
-        self.last_num_cached_tokens = 0
-
-
-    def reset_kv(
-            self,prefix_backend: str| None = None,
-    ) -> None:
-        # 有在途 ticket 时禁止替换 GPU 正在引用的 KV 池
-        if self.async_decode is not None and self.async_decode.pending is not None:
-            raise RuntimeError("drain in-flight decode before resetting KV")
-        if prefix_backend is not None and prefix_backend not in ("none", "hash"):
-            raise ValueError(f"invalid prefix_backend: {prefix_backend!r}")
-        self.scheduler = None
-        self.kv =None
-        self.kv = self.executor.reset_kv(prefix_backend)
-        self.scheduler = self._build_scheduler()
-        self.last_num_cached_tokens = 0
-        torch.cuda.empty_cache()
-
 
     def _resolve_dtype(self) -> torch.dtype:
         if self.config.dtype != "auto":

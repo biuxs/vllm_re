@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import argparse
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -7,7 +10,15 @@ if TYPE_CHECKING:
 
 HERE = Path(__file__).resolve().parent
 
-from src.cli import handle_hub_cli, load_config, merge_cli
+from src.cli import (
+    cuda_sync,
+    drain_engine,
+    handle_hub_cli,
+    load_config,
+    merge_cli,
+    print_bench_report,
+    warmup_engine,
+)
 
 from src import EngineConfig, SamplingParams
 from src.model_hub import resolve_model_path
@@ -21,7 +32,6 @@ DEFAULTS = {
     "top_k": 20,
     "enforce_eager": True,
     "torch_compile": False,
-    "enable_zos": False,
     "compile_mode": "reduce-overhead",
     "compile_dynamic": True,
     "dtype": "auto",
@@ -33,55 +43,144 @@ DEFAULTS = {
     "prefix_backend": "hash",
     "gpu_memory_utilization": 0.9,
     "num_kvcache_blocks": 0,
+    "tp_size": 1,
+    "pp_size": 1,
+    "dp_size": 1,
+    "pp_layer_counts": None,
+    "device_ids": None,
+    "nccl_port": 29500,
+    "master_addr": "127.0.0.1",
+    "master_port": 29500,
+    "nccl_ifname": "",
 }
 
 
-def _make_engine(cfg: dict) -> "Engine":
+def _make_engine(cfg: dict) -> Engine:
     from src import Engine
 
-    options = cfg.copy()
-    for key in ("prompt", "max_new_tokens", "temperature", "top_p", "top_k"):
-        options.pop(key)
-    options["model"] = str(resolve_model_path(options["model"]))
-    print(f"Loading {options['model']} ...")
-    return Engine(EngineConfig(**options))
+    model_path = resolve_model_path(cfg["model"])
+    print(f"Loading {model_path} ...")
+    return Engine(
+        EngineConfig(
+            model=str(model_path),
+            enforce_eager=cfg["enforce_eager"],
+            torch_compile=cfg["torch_compile"],
+            compile_mode=cfg["compile_mode"],
+            compile_dynamic=cfg["compile_dynamic"],
+            dtype=cfg["dtype"],
+            context_len=cfg["context_len"],
+            max_num_seqs=cfg["max_num_seqs"],
+            max_num_batched_tokens=cfg["max_num_batched_tokens"],
+            mix_prefill_decode=cfg["mix_prefill_decode"],
+            kvcache_block_size=cfg["kvcache_block_size"],
+            prefix_backend=cfg["prefix_backend"],
+            gpu_memory_utilization=cfg["gpu_memory_utilization"],
+            num_kvcache_blocks=cfg["num_kvcache_blocks"],
+            tp_size=cfg["tp_size"],
+            pp_size=cfg["pp_size"],
+            dp_size=cfg["dp_size"],
+            pp_layer_counts=cfg["pp_layer_counts"],
+            device_ids=cfg["device_ids"],
+            nccl_port=cfg["nccl_port"],
+            master_addr=cfg["master_addr"],
+            master_port=cfg["master_port"],
+            nccl_ifname=cfg["nccl_ifname"],
+        )
+    )
 
-def generate(cfg: dict, batch: bool) -> None:
+
+def _warmup(engine: Engine, prompt_lens: list[int]) -> float:
+    warm_sp = SamplingParams(temperature=0.0, max_tokens=2, ignore_eos=True)
+    return warmup_engine(
+        prompt_lens,
+        add_request=engine.add_request,
+        drain=lambda: drain_engine(engine.has_unfinished, engine.step),
+        sync=cuda_sync,
+        sampling_params=warm_sp,
+    )
+
+
+def run_single(cfg: dict) -> None:
     engine = _make_engine(cfg)
-    try:
-        if batch:
-            prompts = [
-                "Hello, my name is",
-                "Once upon a time",
-                "The capital of France is",
-                "In machine learning,",
-            ]
-            sampling = SamplingParams(
-                temperature=cfg["temperature"],
-                top_p=cfg["top_p"],
-                top_k=cfg["top_k"],
-                max_tokens=cfg["max_new_tokens"],
-            )
-            for prompt, text in zip(prompts, engine.generate_batch(prompts, sampling)):
-                print(f"\n>>> {prompt}\n{text}")
-        else:
-            print(cfg["prompt"], end="", flush=True)
-            for text in engine.generate(
-                cfg["prompt"],
-                max_new_tokens=cfg["max_new_tokens"],
-                temperature=cfg["temperature"],
-                top_p=cfg["top_p"],
-                top_k=cfg["top_k"],
-            ):
-                print(text, end="", flush=True)
-            print()
-    finally:
-        engine.destroy()
+    prompt = cfg["prompt"]
+    token_ids = list(prompt) if isinstance(prompt, list) else engine.tokenizer.encode(prompt)
+    warmup_s = _warmup(engine, [len(token_ids)])
+
+    sp = SamplingParams(
+        temperature=cfg["temperature"],
+        top_p=cfg["top_p"],
+        top_k=cfg["top_k"],
+        max_tokens=cfg["max_new_tokens"],
+    )
+    seq = engine.add_request(token_ids, sp)
+
+    cuda_sync()
+    t0 = time.perf_counter()
+    t_first = None
+    while not seq.is_finished:
+        engine.step()
+        if t_first is None and seq.num_completion_tokens > 0:
+            cuda_sync()
+            t_first = time.perf_counter()
+    cuda_sync()
+    t_end = time.perf_counter()
+
+    completion = seq.token_ids[seq.num_prompt_tokens :]
+    text = engine.tokenizer.decode(completion)
+    print(f"Prompt: {prompt}")
+    print(f"{prompt}{text}")
+    print_bench_report(
+        (t_first - t0) if t_first is not None else None,
+        len(completion),
+        t_end - t0,
+        decode_s=(t_end - t_first) if t_first is not None else None,
+        warmup_s=warmup_s,
+    )
+
+
+def run_batch(cfg: dict) -> None:
+    engine = _make_engine(cfg)
+    prompts = [
+        "Hello, my name is",
+        "Once upon a time",
+        "The capital of France is",
+        "In machine learning,",
+    ]
+    encoded = [engine.tokenizer.encode(p) for p in prompts]
+    warmup_s = _warmup(engine, [len(ids) for ids in encoded])
+
+    sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
+    seqs = [engine.add_request(ids, sp) for ids in encoded]
+
+    cuda_sync()
+    t0 = time.perf_counter()
+    t_first = None
+    while engine.has_unfinished():
+        engine.step()
+        if t_first is None and any(s.num_completion_tokens > 0 for s in seqs):
+            cuda_sync()
+            t_first = time.perf_counter()
+    cuda_sync()
+    t_end = time.perf_counter()
+
+    n = 0
+    for p, seq in zip(prompts, seqs):
+        ids = seq.token_ids[seq.num_prompt_tokens :]
+        n += len(ids)
+        print(f"\n>>> {p}\n{engine.tokenizer.decode(ids)}")
+    print_bench_report(
+        (t_first - t0) if t_first is not None else None,
+        n,
+        t_end - t0,
+        decode_s=(t_end - t_first) if t_first is not None else None,
+        warmup_s=warmup_s,
+    )
+    print(f"Batch:  {len(prompts)} reqs, {n} completion tokens")
 
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="vllm-v3 FlashAttention + CUDA Graph + Continuous Batching"
+        description="vllm-v4 FlashAttention + CUDA Graph + Continuous Batching"
     )
     p.add_argument("--config", default=None, help="YAML 配置文件路径")
     p.add_argument("--model", default=None)
@@ -103,19 +202,35 @@ def main() -> None:
     p.add_argument(
         "--compile-mode", choices=("default", "reduce-overhead", "max-autotune"), default=None
     )
-    p.add_argument("--compile-dynamic", action="store_true", help="使用动态形状编译 prefill")
+    p.add_argument(
+        "--compile-dynamic",
+        action="store_true",
+        help="符号形状（一次编译覆盖任意长度，避免按长度重编译）",
+    )
     p.add_argument(
         "--no-compile-dynamic",
         action="store_true",
         help="固定形状重放（仅离线固定长度；新长度会重编译）",
     )
-    p.add_argument("--prefix-backend", choices=("none", "hash"), default=None)
+    p.add_argument("--prefix-backend", choices=("none", "hash", "radix"), default=None)
     p.add_argument("--max-num-seqs", type=int, default=None)
-    p.add_argument("--batch", action="store_true", help="运行批量推理演示")
-    p.add_argument("--zos", action="store_true", help="提前一步提交 decode，重叠 CPU 后处理")
+    p.add_argument("--tp", type=int, default=None, help="张量并行度（机内多卡）")
+    p.add_argument("--pp", type=int, default=None, help="流水线并行度（跨机/多卡）")
+    p.add_argument("--dp", type=int, default=None, help="数据并行副本数（多卡吞吐）")
     p.add_argument(
-        "--download", action="store_true", help="下载 --model 指定模型，默认下载列表中全部模型"
+        "--pp-layer-counts",
+        type=str,
+        default=None,
+        help="不均分 PP 每 stage 层数（逗号分隔，如 12,28）",
     )
+    p.add_argument(
+        "--device-ids",
+        type=str,
+        default=None,
+        help="逗号分隔 GPU 映射（如 1,0）；长度应为 dp×tp×pp",
+    )
+    p.add_argument("--batch", action="store_true", help="运行批量推理演示")
+    p.add_argument("--download", action="store_true")
     p.add_argument("--list", action="store_true")
     args = p.parse_args()
 
@@ -138,10 +253,18 @@ def main() -> None:
             "max_num_seqs",
         ),
     )
+    if args.tp is not None:
+        cfg["tp_size"] = args.tp
+    if args.pp is not None:
+        cfg["pp_size"] = args.pp
+    if args.dp is not None:
+        cfg["dp_size"] = args.dp
+    if args.pp_layer_counts is not None:
+        cfg["pp_layer_counts"] = [int(x) for x in args.pp_layer_counts.split(",")]
+    if args.device_ids is not None:
+        cfg["device_ids"] = [int(x) for x in args.device_ids.split(",")]
     if args.cg:
         cfg["enforce_eager"] = False
-    if args.zos:
-        cfg["enable_zos"] = True
     if args.eager:
         cfg["enforce_eager"] = True
     if args.compile:
@@ -155,7 +278,10 @@ def main() -> None:
     if args.no_compile_dynamic:
         cfg["compile_dynamic"] = False
 
-    generate(cfg, args.batch)
+    if args.batch:
+        run_batch(cfg)
+    else:
+        run_single(cfg)
 
 
 if __name__ == "__main__":
