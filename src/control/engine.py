@@ -115,39 +115,6 @@ class Engine:
             return self.async_decode.step()
         return self.execute_batch(self.scheduler.schedule())
     
-    def execute_batch(self, sched) -> tuple[list[tuple[int, list[int]]], int]:
-        if sched.is_empty():
-            # 仍有请求但调度为空：累计空转次数；超过阈值报错，通常表示 KV cache 池耗尽。
-            if not self.scheduler.is_finished():
-                self._idle_steps += 1
-                if self._idle_steps >= self._MAX_IDLE_STEPS:
-                    raise RuntimeError(
-                        "scheduler returned empty for too long while requests remain "
-                        f"(idle_steps={self._idle_steps}). Likely KV pool exhaustion "
-                        f"(free_blocks={self.kv.num_free})."
-                    )
-            return [], 0
-        self._idle_steps = 0
-
-        # 来自 allocate() 的prefill阶段token命中的数量
-        self.last_num_cached_tokens = self.kv.last_num_cached_tokens
-        #本轮所有prefill跑的token数量
-        prefill_tokens = sum(s.num_scheduled_tokens for s in sched.prefills)
-        #本轮所有的token数量
-        metric = prefill_tokens + len(sched.decodes) 
-
-        n = self.executor.run(sched)
-        ids = self.executor.read_samples(n)
-
-        # 正常情况下，prefill的seq是不会结束的，因为还要继续decode生成
-        # 但是如果prompt过长超过限制token长度或者遇到eos,会提前结束
-        finished = self.scheduler.postprocess(sched.sequences, ids)
-        outputs = [
-            (seq.seq_id, seq.token_ids[seq.num_prompt_tokens :]) for seq in finished
-        ] # 返回单请求的请求id，decode输出token
-        return outputs, metric
-    
-
     def generate_batch(
         self,
         prompts: list[str | list[int]],

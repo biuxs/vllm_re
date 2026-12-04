@@ -6,7 +6,6 @@ from ..layers.attention import Attention, AttnInputs
 from ..layers.layernorm import RMSNorm
 from ..layers.activation import SiluAndMul
 from ..layers.rotary import RotaryEmbedding
-from ..layers.qk_norm_rope import qk_norm_rope
 from .loader import default_weight_loader
 
 

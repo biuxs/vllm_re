@@ -36,7 +36,6 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         self.cached_ids: OrderedDict[int, None] = OrderedDict()
         self.on_evict: Callable[[int], None] | None = None
 
-        self.reclaim_fn: Callable[[int], list[int]] | None = None
 
     @property
     def num_free(self) -> int:  # 目前的空闲页数
@@ -63,30 +62,21 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         if self.free_ids:
             return
 
-        if self.reclaim_fn is not None and self.cached_ids:
-            for bid in self.reclaim_fn(1):
-                self._take_cached_to_free(bid, notify=False)
-            if self.free_ids:
-                return
-
         if not self.cached_ids:
             raise RuntimeError("KV block pool exhausted")
 
         bid = next(iter(self.cached_ids))
         self._evict_cached(bid)
 
-    def _take_cached_to_free(self, bid: int, *, notify: bool) -> None:
+    def _evict_cached(self, bid: int) -> None:
         if bid not in self.cached_ids:
             return
-        if notify and self.on_evict is not None:
+        if self.on_evict is not None:
             self.on_evict(bid)
         self.cached_ids.pop(bid, None)
         self.blocks[bid].ref_count = 0
         self.blocks[bid].clear_meta()
         self.free_ids.append(bid)
-
-    def _evict_cached(self, bid: int) -> None: # 驱逐一张缓存页，同时清理它留下的旧哈希映射
-        self._take_cached_to_free(bid, notify=True)
 
     def reclaim_cached(self, bid: int) -> None: # 将一张缓存命中页重新标记为活跃使用
         self.cached_ids.pop(bid, None)
@@ -106,15 +96,6 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
             self.free_ids.remove(bid)
             self.blocks[bid].ref_count = 1
             self.used_ids.add(bid)
-
-    def release_hit(self, bid: int) -> None:  # 释放一份引用，必要时把最后一个引用的页放回缓存或空闲队列
-        block = self.blocks[bid]
-        block.ref_count -= 1
-        if block.ref_count == 0:
-            self.used_ids.discard(bid)
-            block.clear_meta()
-            self.cached_ids.pop(bid, None)
-            self.free_ids.append(bid)
 
     def release_to_cached_or_free(self, bid: int, *, keep_cached: bool) -> None:
         block = self.blocks[bid]

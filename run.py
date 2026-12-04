@@ -212,7 +212,7 @@ def main() -> None:
         action="store_true",
         help="固定形状重放（仅离线固定长度；新长度会重编译）",
     )
-    p.add_argument("--prefix-backend", choices=("none", "hash", "radix"), default=None)
+    p.add_argument("--prefix-backend", choices=("none", "hash"), default=None)
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--tp", type=int, default=None, help="张量并行度（机内多卡）")
     p.add_argument("--pp", type=int, default=None, help="流水线并行度（跨机/多卡）")

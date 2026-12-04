@@ -1,19 +1,20 @@
 import torch
 
 from ..config import EngineConfig
-from ..data import Batch, KVManager, ScheduledBatch
+from ..data import SchedulerOutput, SeqSchedule
+from .batch import Batch
+from .kv_pool import KVPool
 from ..data.sequence import Sequence
 from .cuda_graph import CUDAGraphRunner
 from .layers.attention import AttnInputs, AttnMetadata, attention_context
 from .sampler import Sampler
-from .decode_inputs import advance_decode
 
 
 class ModelRunner:
     def __init__(
         self,
         model,
-        kv: KVManager,
+        kv: KVPool,
         sampler: Sampler,
         *,
         config: EngineConfig,
@@ -69,19 +70,6 @@ class ModelRunner:
         self.prefill_fn = None # compile 函数
         if config.torch_compile:
             self.prefill_fn = self._build_compiled_prefill()
-
-    @torch.inference_mode()
-    def run(self, sched: ScheduledBatch) -> int:
-        #有 prefill 的整批共用 varlen 前向，纯 decode 独立执行。异步回读相同的统一行序
-        seqs = sched.sequences
-        samples = self._run_prefill(seqs) if sched.prefills else self._run_decode(seqs)
-        n = len(seqs)
-        self._copy_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._copy_stream):
-            self._sample_cpu[:n].copy_(samples, non_blocking=True)
-        self._copy_event.record(self._copy_stream)
-        return n
-
 
     def read_samples(
             self,

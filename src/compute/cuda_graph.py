@@ -26,11 +26,6 @@ class CUDAGraphRunner:
         self.logits = torch.empty(max_batch_size, vocab_size, dtype=dtype, device=device)
         self.samples = torch.empty(max_batch_size, dtype=torch.int64, device=device)
 
-    def _forward(self, bs: int, attn: AttnInputs) -> None:
-        hidden = self.model(self.batch.input_ids[:bs], self.batch.positions[:bs], attn)
-        self.model.compute_logits(hidden, out=self.logits[:bs])
-        torch.argmax(self.logits[:bs], dim=-1, out=self.samples[:bs])
-
     @torch.inference_mode()
     def capture(self) -> None:
         torch.cuda.synchronize(self.device)
@@ -56,9 +51,6 @@ class CUDAGraphRunner:
         self.batch.slot_mapping.fill_(-1)
         torch.cuda.synchronize(self.device)
 
-    def can_use(self, bs: int) -> bool:
-        return bs <= self.max_bs
-
     def replay(self, bs: int) -> tuple[torch.Tensor, torch.Tensor]:
         pbs = self._pad_bs(bs)
         self.graphs[pbs].replay()
@@ -68,14 +60,6 @@ class CUDAGraphRunner:
         for b in self.bs_list:
             if b >= bs:
                 return b
-        return bs
-
-    @staticmethod
-    def _make_bs_list(max_bs: int) -> list[int]:
-        bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
-        bs = [b for b in bs if b <= max_bs]
-        if max_bs not in bs:
-            bs.append(max_bs)
         return bs
 
     def destroy(self) -> None:
