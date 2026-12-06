@@ -1,10 +1,39 @@
 # vllm_re
 
-当前代码已接入 v4 的 `Engine → Client → EngineCore → Executor → Worker`、TP/PP/DP 和单卡 ZOS，前缀缓存保留 `none/hash`。修复项、测试结果及尚未验证的完整推理路径见 [v4 实现检查与修复](docs/v4实现检查与修复.md)。下方性能数据来自此前版本的测试。
+当前代码已接入 v4 的 `Engine → Client → EngineCore → Executor → Worker`、TP/PP/DP 和单卡 ZOS，前缀缓存保留 `none/hash`。执行链路见 [EngineCore](src/control/core.py)， 实测见下方性能对比。
 
 > 以 Qwen3 为基准，从零实现自回归推理。v3 在分页 KV、哈希前缀复用、Continuous Batching 和 Chunked Prefill 之上，加入 Paged FlashAttention、融合算子、Decode CUDA Graph、Prefill `torch.compile` 与 ZOS 异步调度。
+>
+> v4 将推理引擎拆为 Engine、Core、Executor 和 Worker，加入张量并行（TP）、流水线并行（PP）和独立副本数据并行（DP）。前缀缓存支持 Hash，ZOS 适用于单卡。
 
 ## 性能对比
+
+### v4： RTX 3090 离线引擎对照
+
+测试于 2026-12-06 进行，自研 v4 固定在提交 `6696f0c`。本节选列实测中有明确改善的指标。官方单卡对照使用  同一张共享 RTX 3090（`CUDA_VISIBLE_DEVICES=6`）和同一份 Qwen3-0.6B 权重。双方以 FP16 运行，TP/PP/DP 均为 1，使用相同的输入 token IDs、greedy 和 `ignore_eos`。关闭前缀缓存，上下文上限 4096，最多 32 条序列、每轮 512 token、96 个 256-token KV 页。
+
+计时复用 [`bench/compare.py` 的请求循环](bench/compare.py)。引擎侧 TTFT 从本地提交请求前计至引擎首次返回该请求的 token。先取每轮的请求中位数，再取各轮中位数。测量排除引擎初始化、预热、分词和 HTTP。
+
+#### v4 与官方 vLLM 单卡对照
+
+v4 使用 PyTorch 2.9.1+cu128 和 FlashAttention 2.8.3，开启 Decode CUDA Graph、Prefill `torch.compile` 和 ZOS。官方 vLLM 0.32.0（PyTorch 2.13.0+cu130）和 0.34.0（PyTorch 2.14.0+cu130）分别运行在独立环境，保留引擎进程、编译、CUDA Graph 与异步调度，使用 FlashAttention 后端。为绕过  的 FlashInfer JIT 预热兼容问题，两版官方均设置 `VLLM_USE_FLASHINFER_SAMPLER=0`。每个配置启动两个独立进程，每个进程每种负载预热 3 轮、实测 5 轮，按 10 轮汇总。
+
+| 并发 × 输入 × 输出 | 官方 vLLM 0.32.0 TTFT | 官方 vLLM 0.34.0 TTFT | 自研 v4 TTFT | 较 0.32.0 下降 | 较 0.34.0 下降 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 128 × 128 | 19.06 ms | 16.88 ms | **4.68 ms** | **75.5%** | **72.3%** |
+| 8 × 128 × 128 | 48.64 ms | 42.93 ms | **19.90 ms** | **59.1%** | **53.6%** |
+
+以上改善范围为共享单卡上的短输入、固定长度 greedy 离线请求。每轮检查了生成 token 数，单请求输出哈希一致，多请求的生成序列存在差异。
+
+#### v4 并行专项：TP / PP / DP
+
+另用  的 RTX 3090 GPU 0、2 做并行对照。两卡经 CPU/NUMA 互联（`nvidia-smi topo -m` 为 `SYS`），拓扑表未提供可用的 P2P 读访问。沿用 v4 的 256-token 输入、128-token 输出口径，使用 Qwen3-0.6B BF16、greedy、`ignore_eos`，关闭前缀缓存，开启 Decode CUDA Graph。单卡分别在 GPU 0 和 GPU 2 测量，双卡配置固定用这两张卡。每种负载预热 2 轮、实测 3 轮取中位数，覆盖 1、8、32 路请求。
+
+- **TP=2 与 PP=2 的每卡 KV 占用**：相同 96 个 256-token 页下，单卡 KV 池为 **2.62 GiB**，按 KV heads 切分的 TP=2 或按层切分的 PP=2 都降到 **1.31 GiB/卡（约 −50%）**。这是 KV 张量占用，模型权重及其他缓冲区另计。
+- **PP=2 的单请求 TTFT**：相对两张卡中 TTFT 更低的 GPU 2 单卡基线，首 token 延迟由 **22.96 降至 16.59 ms（−27.7%）**。两组单请求输出 token 哈希一致。
+- **DP=2 的 32 路聚合吞吐**：两张卡各运行一个完整模型副本并轮询分发请求。相对吞吐较高的 GPU 2 单卡基线，输出吞吐由 **3,585.21 提至 4,917.04 tok/s（+37.1%）**，引擎侧 TTFT 从 **210.55 降至 124.86 ms（−40.7%）**。该结果衡量两卡总吞吐。
+
+TP=2 测试通过临时适配将 PyTorch 2.9.1 缺少的 `all_gather_single` 和 `reduce_scatter_single` 映射到既有张量集合通信接口。仅测试入口做了适配。32 路测试检查了每条请求的生成 token 数，单卡和并行配置的生成序列存在差异。
 
 ### v0 → v1：分页 KV 缓存
 
@@ -137,6 +166,7 @@ CUDA Graph 是单请求纯 Decode 的主要增益来源。`torch.compile` 面向
 ```
 vllm_re/
 ├── run.py                         # CLI 入口
+├── run_torchrun.py                # torchrun 多机多卡入口
 ├── config.yaml                    # 默认推理参数
 ├── bench/                         # 算子、E2E、Decode、Mixed、对照与 profiling
 ├── docs/                          # v2/v3 设计与实测文档
@@ -144,18 +174,23 @@ vllm_re/
 │   ├── config.py                  # 调度、KV、Graph、compile 与 ZOS 配置
 │   ├── control/
 │   │   ├── engine.py              # 请求入口、step 与生命周期
+│   │   ├── core.py                # 批调度与执行编排
+│   │   ├── executor.py            # 单进程 / 多进程执行
+│   │   ├── mp_client.py           # DP 副本与请求分发
 │   │   ├── scheduler.py           # Continuous Batching / Chunked Prefill
 │   │   └── async_decode.py        # ZOS：Decode 提交与 CPU 后处理重叠
 │   ├── data/
 │   │   ├── batch.py               # 统一 Prefill / Decode batch 与持久化输入
 │   │   ├── block_manager.py       # 物理 KV 页分配、回收
-│   │   ├── manager.py             # KV 生命周期与前缀命中
+│   │   ├── kv.py                  # KV 生命周期与前缀命中
 │   │   └── prefix/                # hash / noop 前缀索引
+│   ├── distributed/              # TP / PP 进程组与通信
 │   └── compute/
-│       ├── executor.py            # 计算入口与 KV 初始化
+│       ├── worker.py              # 各 rank 的设备、模型与 KV 初始化
+│       ├── kv_pool.py             # GPU 上的本地 KV 张量
 │       ├── model_runner.py        # Prefill、Decode Graph 与采样
 │       ├── cuda_graph.py          # Decode CUDA Graph 捕获/重放
-│       ├── decode_inputs.py       # 固定地址 Decode 输入缓冲区
+│       ├── batch.py               # 固定地址 Decode 输入缓冲区
 │       ├── sampler.py             # 融合采样与异步回读
 │       ├── models/                # Qwen3 模型与权重装载
 │       └── layers/                # Paged Attention、RMSNorm、RoPE、SwiGLU 等
@@ -174,17 +209,17 @@ Engine.step()
   │   ├─ Decode-first 动态选择请求
   │   └─ 在剩余 token budget 中调度 Prefill chunk
   ├─ Batch 构建统一的 token、position、slot 和 block table
-  ├─ ModelExecutor → ModelRunner
+  ├─ Executor → Worker → ModelRunner
   │   ├─ Prefill：FlashAttention varlen + 可选 torch.compile
   │   └─ Decode：Paged FlashAttention + 可选 CUDA Graph
   ├─ 融合 Sampler 生成 token；ZOS 可与 CPU 后处理重叠
-  └─ Scheduler.postprocess()
-      ├─ 更新 num_computed_tokens
+  └─ Scheduler.update()
+      ├─ 更新已计算的有效 KV 进度 num_cached_tokens
       ├─ 仅在最后一个 Prefill chunk 采样
       └─ 请求结束后只发布已完成计算的整块
 ```
 
-`num_cached_tokens` 只记录本次分配命中的前缀长度，`num_computed_tokens` 才表示 KV 已真实写入的计算进度。即使整个 Prompt 命中缓存，引擎也会重算最后一个位置来获取首个输出 token 的 logits。
+v4 的 `Sequence.num_cached_tokens` 表示当前已计算且 KV 有效的进度，包含前缀命中的部分。即使整个 Prompt 命中缓存，引擎也会重算最后一个位置以获取首个输出 token 的 logits。
 
 ### 模型层
 
@@ -197,7 +232,7 @@ Qwen3ForCausalLM          # 表征与词表投影分离
     │       ├── input_layernorm       # 融合 RMSNorm
     │       ├── self_attn
     │       │   ├── qkv_proj          # 融合 QKV
-    │       │   ├── q_norm / k_norm / RoPE 融合
+    │       │   ├── q_norm / k_norm → RoPE
     │       │   ├── Prefill           # FlashAttention varlen
     │       │   ├── Decode            # Paged FlashAttention
     │       │   └── o_proj
@@ -217,11 +252,16 @@ python run.py --download
 # 推理（默认从 config.yaml 读取参数）
 python run.py --model Qwen3-0.6B --prompt "Hello, my name is"
 
-# 启用 v3 完整优化路径
+# 单卡性能模式
 python run.py --model Qwen3-0.6B --prompt "Hello, my name is" --cg --compile --zos --temperature 0
 
 # Continuous Batching 批量推理演示
 python run.py --batch
+
+# 两卡并行示例（按可用 GPU 调整 CUDA_VISIBLE_DEVICES）
+CUDA_VISIBLE_DEVICES=0,1 python run.py --model Qwen3-0.6B --tp 2 --cg --temperature 0
+CUDA_VISIBLE_DEVICES=0,1 python run.py --model Qwen3-0.6B --pp 2 --cg --temperature 0
+CUDA_VISIBLE_DEVICES=0,1 python run.py --model Qwen3-0.6B --dp 2 --cg --batch
 
 # 列出可用模型
 python run.py --list
