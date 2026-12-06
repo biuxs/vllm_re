@@ -62,6 +62,13 @@ class CUDAGraphRunner:
                 return b
         return bs
 
+    @staticmethod
+    def make_bs_list(max_bs: int) -> list[int]:
+        bs = [1, 2, 4, 8] + list(range(16,max_bs + 1, 16))
+        bs = [b for b in bs if b <= max_bs]
+        if max_bs not in bs:
+            bs.append(max_bs)
+        return bs
     def destroy(self) -> None:
         self.graphs.clear()
         self._graph_pool = None

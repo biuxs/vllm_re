@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 import torch
+from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 
 from ..config import EngineConfig
@@ -98,22 +99,32 @@ class Engine:
             sp = replace(sp, max_tokens=max_ok)
 
         seq = Sequence.from_prompt(token_ids, block_size=self.block_size, sampling=sp)
-        self.scheduler.add(seq)
+        self._seqs[seq.seq_id] = seq # 登记调用者持有的 Sequence，DP 的增量按这个编号写回
+        self._client.add_request(seq)  # 交给客户端，DP=1 直调 Core，DP>1 通过 ZMQ 送入一个副本
         return seq
 
     
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
-        """执行一步调度、前向计算和采样。
+        outputs, metric = self._client.step()
 
-        Returns:
-            tuple:
-                finished: [(seq_id, 本步新生成的 completion token ids)]。
-                metric: 本步处理 token 数，用于吞吐统计。
-        """
-        # 调度可执行的 prefill 与 decode 请求。
-        if self.async_decode is not None:
-            return self.async_decode.step()
-        return self.execute_batch(self.scheduler.schedule())
+        if not isinstance(self._client, InprocClient):
+            for out in outputs:
+                seq = self._seqs.get(out.seq_id)
+                if seq is None:
+                    continue
+                for tid in out.new_token_ids:
+                    seq.apeend_token(tid)
+                if out.is_finished:
+                    seq.status = SequenceStatus.FINISHED
+
+        finished: list[tuple[int, list[int]]] = []
+        for out  in outputs:
+            if out.is_finished:
+                seq = self._seqs.pop(out.seq_id,None)
+                if seq is None:
+                    finished.append((out.seq_id,seq.token_ids[seq.num_prompt_tokens :]))
+        return finished, metric
+
     
     def generate_batch(
         self,

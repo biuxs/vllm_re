@@ -76,7 +76,22 @@ class EngineCore:
             return [], 0
         
         self._idle_steps = 0
-        n_p,n_d = self.executor.run(sched)# 提交批次并返回 prefill 和 decode 各自有几行采样结
+        n_p,n_d = self.executor.run(sched)# 提交批次并返回 prefill 和 decode 各自有几行采样结果
         self.last_num_cached_tokens = self.kv.last_num_cached_tokens
 
-        
+        prefill_toks = sum(
+            s.num_scheduled_tokens for s in sched.prefills
+        )
+        metric = prefill_toks + len(sched.decodes)
+        p_ids, d_ids = self.executor.read_samples(n_p, n_d)
+        outputs = self.scheduler.update(sched, p_ids, d_ids)
+        return outputs, metric
+
+    def destroy(self) -> None:
+        if self.async_decode is not None:
+            self.async_decode.close()
+        self.executor.destroy()
+        self.kv = None
+        self.scheduler = None
+        gc.collect()
+        torch.cuda.empty_cache()

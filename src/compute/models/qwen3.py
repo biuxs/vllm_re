@@ -1,20 +1,44 @@
 import torch
 from torch import nn
 from transformers.models.qwen3 import Qwen3Config
-from collections.abc import Iterable
-from ..layers.attention import Attention, AttnInputs
-from ..layers.layernorm import RMSNorm
-from ..layers.activation import SiluAndMul
-from ..layers.rotary import RotaryEmbedding
-from .loader import default_weight_loader
 
+from ..layers import (
+    Attention,
+    MergedColumnParallelLinear,
+    ParallelLMHead,
+    QKVParallelLinear,
+    RMSNorm,
+    RotaryEmbedding,
+    RowParallelLinear,
+    SiluAndMul,
+    VocabParallelEmbedding,
+)
+from ..layers.attention import AttnInputs
+from ..layers.linear import get_weight_loader
+from ...distributed import IntermediateTensors, PPMissingLayer, get_pp_group, get_pp_indices
+
+
+def _parse_layer_idx(name: str) -> int | None:
+    prefix = "model.layers."
+    if not name.startswith(prefix):
+        return None
+    rest = name[len(prefix) :]
+    idx = rest.split(".", 1)[0]
+    try:
+        return int(idx)
+    except ValueError:
+        return None
 
 class Qwen3MLP(nn.Module):
-    def __init__(self,config:Qwen3Config):
+    def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
-        self.gate_up_proj = nn.Linear(config.hidden_size,2 * config.intermediate_size,bias = False)
 
-        self.down_proj = nn.Linear(config.intermediate_size,config.hidden_size,bias = False)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size, [intermediate_size, intermediate_size], bias=False
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size, hidden_size, bias=False, input_is_parallel=True
+        )
         self.act_fn = SiluAndMul()
     def forward(self,x:torch.Tensor):
         return self.down_proj(self.act_fn(self.gate_up_proj(x)))
@@ -24,27 +48,31 @@ class Qwen3Attention(nn.Module):
     def __init__(self,config:Qwen3Config,layer_id:int):
         super().__init__()
 
-        self.num_heads = config.num_attention_heads
-        self.num_kv_heads = config.num_key_value_heads
         self.head_dim = (
             getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         )
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size =self.num_kv_heads * self.head_dim
 
-        #qkv_proj只会改变hidden_states的最后一个维度，所以q的最后一个维度是q_size所以后面需要unflatten成S，D
-        self.qkv_proj = nn.Linear(
+        self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
-            (self.num_heads + 2 * self.num_kv_heads) * self.head_dim,
+            self.head_dim,
+            config.num_attention_heads,
+            config.num_key_value_heads,
             bias=getattr(config, "attention_bias", False),
         )
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
-
-        self.attn = Attention(self.num_heads,self.head_dim,self.num_kv_heads,layer_id)
-
-        self.q_norm = RMSNorm(self.head_dim,eps = config.rms_norm_eps)
-        self.k_norm = RMSNorm(self.head_dim,eps = config.rms_norm_eps)
-
+        self.num_heads, self.num_kv_heads = self.qkv_proj.num_heads, self.qkv_proj.num_kv_heads
+        self.o_proj = RowParallelLinear(
+            self.qkv_proj.num_heads_total * self.head_dim,
+            config.hidden_size,
+            input_is_parallel=True,
+        )
+        self.q_size, self.kv_size = (
+            self.num_heads * self.head_dim,
+            self.num_kv_heads * self.head_dim,
+        )
+        self.attn = Attention(self.num_heads, self.head_dim, self.num_kv_heads, layer_id=layer_id)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        
     def forward(self,
                 positions:torch.Tensor,
                 hidden_states:torch.Tensor,
@@ -94,17 +122,29 @@ class Qwen3DecoderLayer(nn.Module):
         return self.mlp(hidden_states),residual
 
 class Qwen3Model(nn.Module):
-    def __init__(self,config:Qwen3Config):
+    def __init__(self, config:Qwen3Config):
         super().__init__()
-
-        self.norm = RMSNorm(config.hidden_size,eps=config.rms_norm_eps)
+        pp = get_pp_group()
+        self.rotary_emd = RotaryEmbedding.from_config(config)
+        self.start_layer, self.end_layer = get_pp_indices(
+             config.num_hidden_layers, pp.group_rank, pp.size
+        )
+        self.embed_tokens = (
+            VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+            if pp.is_first_rank
+            else PPMissingLayer()
+        )
 
         self.layers = nn.ModuleList(
-            [Qwen3DecoderLayer(config,i) for i in range(config.num_hidden_layers)]
+            [Qwen3DecoderLayer(config,layer_id= local_i) for local_i in range(self.end_layer - self.start_layer)]
         )
-        self.embed_tokens = nn.Embedding(config.vocab_size,config.hidden_size)
 
-        self.rotary_emd = RotaryEmbedding.from_config(config)
+        self.norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if pp.is_last_rank
+            else PPMissingLayer()
+        )
+
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, attn: AttnInputs) -> torch.Tensor:
         hidden_states,residual = self.embed_tokens(input_ids),None
         for layer in self.layers:
@@ -114,14 +154,16 @@ class Qwen3Model(nn.Module):
 
 class Qwen3ForCausalLM(nn.Module):
     def __init__(self,config:Qwen3Config):
-            super().__init__()
+        super().__init__()
 
-            self.model = Qwen3Model(config)
+        self.model = Qwen3Model(config)
 
-            tied = getattr(config,"tie_word_embeddings",False)
-            self.lm_head = nn.Linear(config.hidden_size,config.vocab_size,bias=False, device="meta" if tied else None)
-            if tied:# 启用参数共享时让输入词嵌入和输出头引用同一参数
-                self.lm_head.weight = self.model.embed_tokens.weight
+        tied = getattr(config,"tie_word_embeddings",False)
+        self.lm_head = (
+            ParallelLMHead(config.hidden_size, config.vocab_size, bias=False)
+            if get_pp_group().is_last_rank
+            else PPMissingLayer()
+        )
     def forward(self,input_ids:torch.Tensor,positions:torch.Tensor,attn: AttnInputs) -> torch.Tensor:
         return self.model(input_ids,positions,attn)
 
@@ -130,38 +172,53 @@ class Qwen3ForCausalLM(nn.Module):
               return torch.mm(hidden_states, self.lm_head.weight.t(), out=out)  # 把矩阵乘法结果写进预分配缓冲，供图内 argmax 使用
          return self.lm_head(hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
-        # Q/K/V 和 gate/up 在 checkpoint 中分开保存，分别写入融合投影。
+    def load_weights(self, weights):
+        stacked = [
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+        ]
         params = dict(self.named_parameters())
         loaded = set()
         skipped = []
 
-        attn = self.model.layers[0].self_attn
-        q, kv = attn.q_size, attn.kv_size
-        intermediate = self.model.layers[0].mlp.down_proj.in_features
-        slices = {
-            "q_proj": ("qkv_proj",0, attn.q_size),
-            "k_proj": ("qkv_proj",attn.q_size, attn.kv_size),
-            "v_proj": ("qkv_proj",attn.q_size + attn.kv_size, attn.kv_size),
-            "gate_proj": ("gate_up_proj", 0, intermediate),
-            "up_proj": ("gate_up_proj", intermediate, intermediate),
-        }
-        for name, weight in weights:
-            projection = name.split(".")[-2]
-            if projection in slices:
-                target, offset, size = slices[projection]
-                target_name = name.replace(projection, target)
-                params[target_name].data[offset : offset + size].copy_(weight)
-                loaded.add(target_name)
-            elif name in params:
-                default_weight_loader(params[name], weight)
-                loaded.add(name)
+        for name, w in weights:
+            layer_idx = _parse_layer_idx(name)
+            if layer_idx is not None:
+                if not (self.model.start_layer <= layer_idx < self.model.end_layer):
+                    continue
+
+                name = name.replace(
+                    f"model.layers.{layer_idx}.",
+                    f"model.layers.{layer_idx - self.model.start_layer}.",
+                    1,
+                )
+
+            for param_name, weight_name, shard_id in stacked:
+                if weight_name not in name:
+                    continue
+
+                our = name.replace(weight_name, param_name)
+                if our in params:
+                    params[our].weight_loader(params[our], w, shard_id)
+                    loaded.add(our)
+                else:
+                    skipped.append(name)
+                break
+
             else:
-                skipped.append(name)
+                if name in params:
+                    get_weight_loader(params[name])(params[name], w)
+                    loaded.add(name)
+                else:
+                    skipped.append(name)
 
         unloaded = set(params) - loaded
         if "lm_head.weight" in unloaded and "model.embed_tokens.weight" in loaded:
-            default_weight_loader(params["lm_head.weight"], params["model.embed_tokens.weight"])
+            embed = params["model.embed_tokens.weight"].data
+            params["lm_head.weight"].data.copy_(embed[1:])
             loaded.add("lm_head.weight")
             unloaded.discard("lm_head.weight")
 
@@ -169,5 +226,3 @@ class Qwen3ForCausalLM(nn.Module):
             print(f"[WARN] {len(unloaded)} params NOT loaded: {sorted(unloaded)[:10]}...")
         if skipped:
             print(f"[INFO] {len(skipped)} HF weights skipped (not in model): {skipped[:5]}...")
-
-

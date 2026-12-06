@@ -1,82 +1,249 @@
+from __future__ import annotations
+
 import torch
 
 from ..config import EngineConfig
 from ..data import SchedulerOutput, SeqSchedule
+from ..distributed import (
+    IntermediateTensors,
+    get_pp_group,
+    get_tp_group,
+    get_world_group,
+    recv_tensors,
+    send_tensors,
+)
 from .batch import Batch
-from .kv_pool import KVPool
-from ..data.sequence import Sequence
 from .cuda_graph import CUDAGraphRunner
+from .kv_pool import KVPool
 from .layers.attention import AttnInputs, AttnMetadata, attention_context
 from .sampler import Sampler
 
 
 class ModelRunner:
     def __init__(
-        self,
-        model,
-        kv: KVPool,
-        sampler: Sampler,
-        *,
-        config: EngineConfig,
-        device: torch.device,
+        self, model, kv: KVPool, sampler: Sampler, *, config: EngineConfig, device: torch.device
     ) -> None:
         self.model = model
         self.kv = kv
-        self.block_size = kv.block_size
-        self.device = device
         self.sampler = sampler.to(device=device)
         self.config = config
+        self.device = device
+        self.block_size = kv.block_size
         self.kv_cache = kv.kv_cache
         self.dtype = kv.dtype
-        #保存所有请求共享且不随 step 改变的 KV Cache 引用
+        self.hidden_size = config.hf_config.hidden_size
         self._meta = AttnMetadata(kv_cache=self.kv_cache)
 
-        max_bs = config.max_num_seqs
-        max_blocks = (config.context_len + self.block_size - 1) // self.block_size 
+        pp = get_pp_group()
+        tp = get_tp_group()
+        self._pp_group = pp
+        self.is_first_pp = pp.is_first_rank
+        self.is_last_pp = pp.is_last_rank
+        self.is_driver = self.is_last_pp and tp.group_rank == 0
+
+        max_bs = min(config.max_num_seqs, 256) # 最大序列批大小
+        max_blocks = (config.context_len + self.block_size - 1) // self.block_size # 最大长度序列需要的 KV Cache Block 数
+        self.max_bs = max_bs
         self.batch = Batch(
             max_bs=max_bs,
             max_tokens=max(config.max_num_batched_tokens, max_bs),
             max_blocks=max_blocks,
             vocab_size=config.hf_config.vocab_size,
             device=device,
+            block_size=self.block_size,
         )
 
+        self._pp_recv = self._make_pp_buffer(max_bs) if not self.is_first_pp else None
+        self._pp_send = self._make_pp_buffer(max_bs) if not self.is_last_pp else None
+        self._decode_out = (
+            torch.zeros(max_bs, self.hidden_size, dtype=self.dtype, device=device)
+            if self.is_last_pp
+            else None
+        )# 最后一个PP Stage不需要继续发送中间结果，而是保存最终Hidden States
 
-        # 采样结果异步 D2H：独立 copy stream + pinned buffer，采样 kernel 与拷贝解耦。
-        # cuda.Stream GPU上的任务队列 _copy_stream 是一条专用流，做 GPU CPU 拷贝
-        self._copy_stream = torch.cuda.Stream(device=device)
+        # 独立的数据拷贝CUDA Stream
+        self._copy_stream = torch.cuda.Stream(device=device) 
+        # 标记异步拷贝是否完成
+        self._copy_event = torch.cuda.Event()
+        # 使用锁页内存存储采样结果，一次run_forward()可能同时执行Decode和Prefill
+        self._sample_cpu = torch.empty(max_bs * 2, dtype=torch.int64, pin_memory=True) 
 
-        self._copy_event = torch.cuda.Event()# cuda.Event GPU上的标记点，用来做跨流同步
-
-        # CPU侧的接收缓冲区
-        # pin_memory 锁页内存，GPU DMA 可用直接访问 D2H 拷贝速度明显更快，且支持异步拷贝
-
-        self._sample_cpu = torch.empty(max_bs, dtype=torch.int64, pin_memory=True)
-        
         self.cuda_graph_runner: CUDAGraphRunner | None = None
         if not config.enforce_eager:
-            self.cuda_graph_runner = CUDAGraphRunner(
-                model=self.model,
-                batch=self.batch.decode,
-                meta=self._meta,
-                max_batch_size=min(max_bs,256),
-                vocab_size=config.hf_config.vocab_size,
-                dtype=self.dtype,
-                device=device,
-            )
-            self.cuda_graph_runner.capture() # 实例时直接捕获
-            # 构建 compile 包装函数
-            # 这里构建的是无前缀缓存的场景
-        self.prefill_fn = None # compile 函数
+            world = get_world_group()
+            if world.size > 1: # 等待所有 Rank 都到达 CUDA Graph 初始化阶段
+                world.barrier()
+            self.cuda_graph_runner = CUDAGraphRunner(CUDAGraphRunner.make_bs_list(max_bs), device)
+            self.cuda_graph_runner.capture(self._decode_body)
+            if world.size > 1: # 等待所有 Rank 完成捕获，再进入后续初始化阶段
+                world.barrier()
+
+        self.prefill_fn = None
         if config.torch_compile:
             self.prefill_fn = self._build_compiled_prefill()
 
-    def read_samples(
-            self,
-            n: int,
-    ) ->list[int]:
-        self._copy_event.synchronize()
-        return self._sample_cpu[:n].tolist()
+    #创建PP中间张量缓冲区
+    def _make_pp_buffer(self, n: int) -> IntermediateTensors:
+        return IntermediateTensors(
+            hidden_states=torch.empty(n, self.hidden_size, dtype=self.dtype, device=self.device),
+            residual=torch.empty(n, self.hidden_size, dtype=self.dtype, device=self.device),
+        )
+
+    # 获取下一个PP Rank
+    def _pp_dst(self) -> int:
+        return self._pp_group.next_group_rank
+
+    # 获取上一个PP Rank
+    def _pp_src(self) -> int:
+        return self._pp_group.prev_group_rank
+
+    
+    def _send_intermediate(self, out: IntermediateTensors) -> None:
+        send_tensors((out["hidden_states"], out["residual"]), self._pp_dst(), self._pp_group)
+
+
+    def _recv_intermediate(self, n: int, *, static: bool = False) -> IntermediateTensors:
+        buf = self._pp_recv if static else self._make_pp_buffer(n)
+        h = buf["hidden_states"][:n]
+        r = buf["residual"][:n]
+        recv_tensors((h, r), self._pp_src(), self._pp_group)
+        return IntermediateTensors(hidden_states=h, residual=r)
+
+    @torch.inference_mode()
+    def run_forward(self, sched: SchedulerOutput):
+        d = self._run_decode(sched.decodes) if sched.decodes else None
+        p = self._run_prefill(sched.prefills) if sched.prefills else None
+        if not self.is_last_pp:
+            return None
+        return self._stage_samples(p, d)
+
+    def _decode_attn(self, bs: int) -> AttnInputs:
+        return AttnInputs(
+            slot_mapping=self.batch.slot_mapping[:bs],
+            is_prefill=False,
+            cache_seqlens=self.batch.cache_seqlens[:bs],
+            block_tables=self.batch.block_tables[:bs],
+        )
+
+    #CG捕获的模型计算主体，只将模型 Forward 和相关缓冲区写入操作纳入 _decode_body()，LM Head 和 Sampling 位于 Graph 外部
+    def _decode_body(self, bs: int):
+        it = None
+        if not self.is_first_pp:
+            assert self._pp_recv is not None
+            it = IntermediateTensors(
+                hidden_states=self._pp_recv["hidden_states"][:bs], # 直接在静态缓冲区获取，没有调用recv_tensors()，所有PP的收发在图外
+                residual=self._pp_recv["residual"][:bs], 
+            )
+        with attention_context(self._meta): # 为 Attention 算子提供当前 Worker 的 KV Cache 上下文
+            out = self.model(
+                self.batch.input_ids[:bs], self.batch.positions[:bs], self._decode_attn(bs), it
+            )
+        if self.is_last_pp:
+            self._decode_out[:bs] = out
+            return self._decode_out[:bs]
+        assert self._pp_send is not None
+        self._pp_send["hidden_states"][:bs].copy_(out["hidden_states"])
+        self._pp_send["residual"][:bs].copy_(out["residual"])
+        return out
+
+    #执行完整的decode流程
+    def _run_decode(self, seqs: list[SeqSchedule], input_ids_gpu=None):
+        if not seqs:
+            return None
+        bs = len(seqs)
+        pad_to = (
+            self.cuda_graph_runner._pad_bs(bs)
+            if self.cuda_graph_runner is not None and bs <= self.max_bs
+            else None
+        )
+        self.batch.build_decode(seqs, pad_to=pad_to)
+        if input_ids_gpu is not None:
+            self.batch.input_ids[:bs].copy_(input_ids_gpu, non_blocking=True)
+
+        if self.cuda_graph_runner is not None and bs <= self.max_bs:
+            if not self.is_first_pp:
+                self._recv_intermediate(bs, static=True)
+            hidden, _ = self.cuda_graph_runner.replay(bs)
+            if not self.is_last_pp:
+                self._send_intermediate(
+                    IntermediateTensors(
+                        hidden_states=self._pp_send["hidden_states"][:bs],
+                        residual=self._pp_send["residual"][:bs],
+                    )
+                )
+                return None
+            hidden = hidden[:bs]
+        else:
+            it = self._recv_intermediate(bs) if not self.is_first_pp else None
+            with attention_context(self._meta):
+                hidden = self.model(
+                    self.batch.input_ids[:bs], self.batch.positions[:bs], self._decode_attn(bs), it
+                )
+            if not self.is_last_pp:
+                self._send_intermediate(hidden)
+                return None
+
+        return self._sample_logits(hidden, bs)
+
+    def _prefill_attn(
+        self, bs: int, n_tokens: int, max_q: int, max_k: int, has_cache: bool
+    ) -> AttnInputs:
+        return AttnInputs(
+            slot_mapping=self.batch.slot_mapping[:n_tokens],
+            is_prefill=True,
+            cu_seqlens_q=self.batch.cu_seqlens_q[: bs + 1],
+            cu_seqlens_k=self.batch.cu_seqlens_k[: bs + 1],
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            block_tables=self.batch.block_tables[:bs] if has_cache else None,
+        )
+
+    def _run_prefill(self, seqs: list[SeqSchedule]):
+        if not seqs:
+            return None
+        n_tokens, max_q, max_k, has_cache = self.batch.build_prefill(seqs)
+        bs = len(seqs)
+        it = self._recv_intermediate(n_tokens) if not self.is_first_pp else None
+
+        if self.prefill_fn is not None and all(s.num_cached_tokens == 0 for s in seqs):
+            with attention_context(self._meta):
+                hidden = self.prefill_fn(
+                    self.batch.input_ids[:n_tokens],
+                    self.batch.positions[:n_tokens],
+                    self.batch.slot_mapping[:n_tokens],
+                    self.batch.cu_seqlens_q[: bs + 1],
+                    max_q,
+                    it,
+                )
+        else:
+            with attention_context(self._meta):
+                hidden = self.model(
+                    self.batch.input_ids[:n_tokens],
+                    self.batch.positions[:n_tokens],
+                    self._prefill_attn(bs, n_tokens, max_q, max_k, has_cache),
+                    it,
+                )
+
+        if not self.is_last_pp:
+            self._send_intermediate(hidden)
+            return None
+        if not any(s.need_sample for s in seqs):
+            if not self.is_driver:
+                return None
+            return torch.zeros(bs, dtype=torch.int64, device=self.device)
+        last = self.batch.cu_seqlens_q[1 : bs + 1] - 1
+        return self._sample_logits(hidden[last], bs)
+
+    def _sample_logits(self, hidden: torch.Tensor, bs: int) -> torch.Tensor | None:
+        if self.batch.all_greedy:
+            ids = self.model.argmax(hidden)
+            if not self.is_driver:
+                return None
+            return ids
+        logits = self.model.compute_logits(hidden)
+        if not self.is_driver:
+            return None
+        return self._sample(bs, logits)
 
     def _sample(self, bs: int, logits: torch.Tensor) -> torch.Tensor:
         return self.sampler(
@@ -93,91 +260,60 @@ class ModelRunner:
             max_top_k=self.batch.max_top_k,
         )
 
-    def _run_decode(
-        self,
-        seqs: list[Sequence],
-        input_ids_gpu=None,
-        *,
-        token_offset=0,
-        refresh_block_tables=False,
-    ) -> torch.Tensor:
-        decode = self.batch.decode
-        bs = len(seqs)
-        if input_ids_gpu is not None and token_offset == 1: # gpu相对cpu提前一个token
-            if refresh_block_tables:
-                decode.refresh_tables(seqs)
-            advance_decode(decode, input_ids_gpu, bs, self.block_size)
-        else:
-            self.batch.build_decode(seqs, token_offset=token_offset, input_ids_gpu=input_ids_gpu)
-        runner = self.cuda_graph_runner
-        if runner is not None and runner.can_use(bs):
-            logits, samples = runner.replay(bs)
-            if self.batch.all_greedy:
-                return samples
-        else:
-            attn = AttnInputs(
-                slot_mapping=decode.slot_mapping[:bs],
-                is_prefill=False,
-                cache_seqlens=decode.cache_seqlens[:bs],
-                block_tables=decode.block_tables[:bs],
-            )
-            with attention_context(self._meta):
-                hidden = self.model(decode.input_ids[:bs], decode.positions[:bs], attn)
-            logits = self.model.compute_logits(hidden)
-        return self._sample(bs, logits)
+    def _stage_samples(self, p: torch.Tensor | None, d: torch.Tensor | None) -> tuple[int, int]:
+        n_p = 0 if p is None else p.numel()
+        n_d = 0 if d is None else d.numel()
+        need = n_p + n_d
+        if need > self._sample_cpu.numel():
+            self._sample_cpu = torch.empty(need, dtype=torch.int64, pin_memory=True)
+        cur = torch.cuda.current_stream()
+        self._copy_stream.wait_stream(cur)
+        with torch.cuda.stream(self._copy_stream):
+            if d is not None:
+                self._sample_cpu[:n_d].copy_(d, non_blocking=True)
+            if p is not None:
+                self._sample_cpu[n_d : n_d + n_p].copy_(p, non_blocking=True)
+        self._copy_event.record(self._copy_stream)
+        return n_p, n_d
 
-    def _run_prefill(self, seqs: list[Sequence]) -> torch.Tensor:
-    # 构建分页 varlen 元数据，取每条请求最后一个 query 的 logits，必要时给中间 chunk 返回占位。
-        n_tokens, max_q, max_k = self.batch.build_prefill(seqs)
-        bs = len(seqs)
+    def read_samples(self, n_p: int, n_d: int) -> tuple[list[int], list[int]]:
+        self._copy_event.synchronize()
+        p_ids = self._sample_cpu[n_d : n_d + n_p].tolist() if n_p else []
+        d_ids = self._sample_cpu[:n_d].tolist() if n_d else []
+        return p_ids, d_ids
+
+    def _resolve_compile_mode(self) -> str:
+        if get_tp_group().size == 1:
+            return self.config.compile_mode
+        return "max-autotune-no-cudagraphs"
+
+    def _prefill_forward(
+        self, input_ids, positions, slot_mapping, cu_seqlens, max_seqlen, intermediate_tensors
+    ):
         attn = AttnInputs(
-            slot_mapping=self.batch.slot_mapping[:n_tokens],
+            slot_mapping=slot_mapping,
             is_prefill=True,
-            cu_seqlens_q=self.batch.cu_seqlens_q[: bs + 1],
-            cu_seqlens_k=self.batch.cu_seqlens_k[: bs + 1],
-            max_seqlen_q=max_q,
-            max_seqlen_k=max_k,
-            block_tables=self.batch.block_tables[:bs],
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
         )
-        forward = self.prefill_fn if self.prefill_fn is not None else self.model
-        with attention_context(self._meta):
-            hidden = forward(self.batch.input_ids[:n_tokens], self.batch.positions[:n_tokens], attn)
-        if not any(s.need_sample for s in seqs):
-            return torch.zeros(bs, dtype=torch.int64, device=self.device)
-        last = self.batch.cu_seqlens_q[1 : bs + 1] - 1
-        logits = self.model.compute_logits(hidden[last])
-        return self._sample(bs, logits)
-
-    def _prefill_forward(self, input_ids, positions, attn):
-        return self.model(input_ids, positions, attn)
+        return self.model(input_ids, positions, attn, intermediate_tensors)
 
     def _build_compiled_prefill(self):
-        #预热
         fn = torch.compile(
             self._prefill_forward,
-            mode=self.config.compile_mode,
+            mode=self._resolve_compile_mode(),
             dynamic=self.config.compile_dynamic,
         )
-        capacity = self.kv_cache.shape[2] * self.block_size
-        limit = min(self.config.context_len, capacity)
-        n = min(256, max(1, limit // 2))
-        ids = torch.zeros(n, dtype=torch.int64, device=self.device)
+        n = min(256, self.config.context_len)
+        ids = torch.arange(1, n + 1, dtype=torch.int64, device=self.device)
         pos = torch.arange(n, dtype=torch.int64, device=self.device)
         cu = torch.tensor([0, n], dtype=torch.int32, device=self.device)
         sm = torch.arange(n, dtype=torch.int32, device=self.device)
-        offset = min(n, limit - n)
-        cu_k = torch.tensor([0, n + offset], dtype=torch.int32, device=self.device)
-        tables = torch.arange(
-            (n + offset + self.block_size - 1) // self.block_size,
-            dtype=torch.int32,
-            device=self.device,
-        ).unsqueeze(0)
+        it = self._make_pp_buffer(n) if not self.is_first_pp else None
         with attention_context(self._meta), torch.inference_mode():
-            attn = AttnInputs(sm, True, cu, cu, n, n, tables)
-            fn(ids, pos, attn)
-            if offset:
-                cached = AttnInputs(sm + offset, True, cu, cu_k, n, n + offset, tables)
-                fn(ids, pos + offset, cached)
+            fn(ids, pos, sm, cu, n, it)
         torch.cuda.synchronize()
         self.kv_cache.zero_()
         return fn

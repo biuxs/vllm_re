@@ -54,29 +54,27 @@ class Worker:
 
     def init_environment(self, init_method: str | None = None) -> None:
         ifname = self.config.nccl_ifname or "lo"
-        set_nccl_env(
-            ifname,
-            disable_ib=not bool(self.config.nccl_ifname)
-        )
+        set_nccl_env(ifname, disable_ib=not bool(self.config.nccl_ifname))
+
         if init_method is None and self.config.master_addr in ("", "127.0.0.1", "localhost"):
             init_method = (
-                f"file:///tmp/vllm_re_rdv_{self.config.nccl_port}"
+                f"file:///tmp/dzyy_vllm_rdv_{self.config.nccl_port}"
                 f"_{self.config.tp_size}_{self.config.pp_size}"
             )
         else:
             init_method = init_method or (
-                f"tcp://{self.config.master_addr}:{self.config.master_port}"
+                f"tcp://{self.config.master_addr}:{self.config.nccl_port}"
             )
         init_distributed_environment(
-            world_size = self.world_size,
-            rank = self.rank,
+            world_size=self.world_size,
+            rank=self.rank,
             local_rank=self._device_id(),
             backend="nccl",
             init_method=init_method,
         )
         initialize_model_parallel(self.tp_size, self.pp_size, self.tp_rank, self.pp_rank)
         self.is_last_pp = get_pp_group().is_last_rank
-        #自定义PP层数划分,pp支持异构GPU推理
+
         if self.config.pp_layer_counts is not None:
             counts = self.config.pp_layer_counts
             assert len(counts) == self.pp_size, "pp_layer_counts 长度须等于 pp_size"
@@ -84,7 +82,7 @@ class Worker:
                 "pp_layer_counts 之和须等于模型层数"
             )
             set_pp_layer_ranges(counts)
-    
+
     def _device_id(self) -> int:
         if self.config.device_ids is not None:
             return self.config.device_ids[self.rank]
