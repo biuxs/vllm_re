@@ -1,4 +1,4 @@
-"""Compare V3 and Transformers on identical prompts and teacher-forced histories."""
+"""Compare this engine and Transformers on identical teacher-forced histories."""
 
 import argparse
 import gc
@@ -44,11 +44,13 @@ def compare(model, dtype, count):
         .to("cuda")
         .eval()
     )
-    runner = engine.executor.runner
-    sample = runner._sample
+    runner = engine._client.engine_core.executor.worker.model_runner
+    sample = runner._sample_logits
     state = {}
 
-    def capture(bs, logits):
+    def capture(hidden, bs):
+        # Greedy v4 bypasses _sample(); intercept before the LM-head decision.
+        logits = runner.model.compute_logits(hidden)
         state["logits"] = logits[0].float().cpu()
         return torch.tensor([state["token"]], dtype=torch.int64, device=logits.device)
 
@@ -65,7 +67,7 @@ def compare(model, dtype, count):
             seq = engine.add_request(
                 ids, SamplingParams(temperature=0, max_tokens=count, ignore_eos=True)
             )
-            runner._sample = capture
+            runner._sample_logits = capture
             cache = None
             inputs = torch.tensor([ids], device="cuda")
             tokens, steps = [], []
@@ -103,7 +105,7 @@ def compare(model, dtype, count):
                 )
                 tokens.append(chosen)
                 inputs = torch.tensor([[chosen]], device="cuda")
-            runner._sample = sample
+            runner._sample_logits = sample
             free = engine.add_request(
                 ids, SamplingParams(temperature=0, max_tokens=count, ignore_eos=True)
             )
@@ -129,7 +131,7 @@ def compare(model, dtype, count):
                 flush=True,
             )
     finally:
-        runner._sample = sample
+        runner._sample_logits = sample
         engine.destroy()
         del reference
         gc.collect()

@@ -34,7 +34,7 @@ def _decode_schedule(s: Sequence) -> "SeqSchedule":
     temperature, top_p, top_k, min_p = _sampling_fields(s)
     return SeqSchedule(
         seq_id=s.seq_id,
-        block_table=s.block_table,
+        block_table=list(s.block_table),
         num_cached_tokens=s.num_cached_tokens,
         token_ids=[s.last_token],
         need_sample=False,
@@ -51,7 +51,7 @@ def _prefill_schedule(s: Sequence) -> "SeqSchedule":
     temperature, top_p, top_k, min_p = _sampling_fields(s)
     return SeqSchedule(
         seq_id=s.seq_id,
-        block_table=s.block_table,
+        block_table=list(s.block_table),
         num_cached_tokens=s.num_cached_tokens,
         token_ids=s.token_ids[start:end],
         need_sample=s.need_sample,

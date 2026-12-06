@@ -1,4 +1,7 @@
 # vllm_re
+
+当前代码已接入 v4 的 `Engine → Client → EngineCore → Executor → Worker`、TP/PP/DP 和单卡 ZOS，前缀缓存保留 `none/hash`。修复项、测试结果及尚未验证的完整推理路径见 [v4 实现检查与修复](docs/v4实现检查与修复.md)。下方性能数据来自此前版本的测试。
+
 > 以 Qwen3 为基准，从零实现自回归推理。v3 在分页 KV、哈希前缀复用、Continuous Batching 和 Chunked Prefill 之上，加入 Paged FlashAttention、融合算子、Decode CUDA Graph、Prefill `torch.compile` 与 ZOS 异步调度。
 
 ## 性能对比

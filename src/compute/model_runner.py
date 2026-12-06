@@ -41,9 +41,9 @@ class ModelRunner:
         self.is_last_pp = pp.is_last_rank
         self.is_driver = self.is_last_pp and tp.group_rank == 0
 
-        max_bs = min(config.max_num_seqs, 256) # 最大序列批大小
+        max_bs = config.max_num_seqs # 最大序列批大小
         max_blocks = (config.context_len + self.block_size - 1) // self.block_size # 最大长度序列需要的 KV Cache Block 数
-        self.max_bs = max_bs
+        self.max_graph_bs = min(max_bs, 256)
         self.batch = Batch(
             max_bs=max_bs,
             max_tokens=max(config.max_num_batched_tokens, max_bs),
@@ -73,7 +73,7 @@ class ModelRunner:
             world = get_world_group()
             if world.size > 1: # 等待所有 Rank 都到达 CUDA Graph 初始化阶段
                 world.barrier()
-            self.cuda_graph_runner = CUDAGraphRunner(CUDAGraphRunner.make_bs_list(max_bs), device)
+            self.cuda_graph_runner = CUDAGraphRunner(CUDAGraphRunner.make_bs_list(self.max_graph_bs), device)
             self.cuda_graph_runner.capture(self._decode_body)
             if world.size > 1: # 等待所有 Rank 完成捕获，再进入后续初始化阶段
                 world.barrier()
@@ -115,7 +115,7 @@ class ModelRunner:
         p = self._run_prefill(sched.prefills) if sched.prefills else None
         if not self.is_last_pp:
             return None
-        return self._stage_samples(p, d)
+        return self._stage_samples(p, d) if self.is_driver else None
 
     def _decode_attn(self, bs: int) -> AttnInputs:
         return AttnInputs(
@@ -153,14 +153,12 @@ class ModelRunner:
         bs = len(seqs)
         pad_to = (
             self.cuda_graph_runner._pad_bs(bs)
-            if self.cuda_graph_runner is not None and bs <= self.max_bs
+            if self.cuda_graph_runner is not None and bs <= self.max_graph_bs
             else None
         )
-        self.batch.build_decode(seqs, pad_to=pad_to)
-        if input_ids_gpu is not None:
-            self.batch.input_ids[:bs].copy_(input_ids_gpu, non_blocking=True)
+        self.batch.build_decode(seqs, pad_to=pad_to, input_ids_gpu=input_ids_gpu)
 
-        if self.cuda_graph_runner is not None and bs <= self.max_bs:
+        if self.cuda_graph_runner is not None and bs <= self.max_graph_bs:
             if not self.is_first_pp:
                 self._recv_intermediate(bs, static=True)
             hidden, _ = self.cuda_graph_runner.replay(bs)
@@ -271,8 +269,10 @@ class ModelRunner:
         with torch.cuda.stream(self._copy_stream):
             if d is not None:
                 self._sample_cpu[:n_d].copy_(d, non_blocking=True)
+                d.record_stream(self._copy_stream)
             if p is not None:
                 self._sample_cpu[n_d : n_d + n_p].copy_(p, non_blocking=True)
+                p.record_stream(self._copy_stream)
         self._copy_event.record(self._copy_stream)
         return n_p, n_d
 
@@ -306,8 +306,8 @@ class ModelRunner:
             mode=self._resolve_compile_mode(),
             dynamic=self.config.compile_dynamic,
         )
-        n = min(256, self.config.context_len)
-        ids = torch.arange(1, n + 1, dtype=torch.int64, device=self.device)
+        n = min(256, self.config.context_len, self.kv.num_blocks * self.block_size)
+        ids = torch.arange(n, dtype=torch.int64, device=self.device) % self.config.hf_config.vocab_size
         pos = torch.arange(n, dtype=torch.int64, device=self.device)
         cu = torch.tensor([0, n], dtype=torch.int32, device=self.device)
         sm = torch.arange(n, dtype=torch.int32, device=self.device)

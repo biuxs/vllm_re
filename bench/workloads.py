@@ -40,7 +40,9 @@ def run_sample(engine, args, batch, length):
     long_prompts = [token_ids(args.long_prompt, row + batch, vocab) for row in range(batch)]
     params = SamplingParams(temperature=0, max_tokens=args.output_tokens, ignore_eos=True)
     seqs, starts, first, last, seen = [], {}, {}, {}, {}
-    controller = getattr(engine, "async_decode", None)
+    client = engine._client
+    core = getattr(client, "engine_core", None)
+    controller = getattr(core, "async_decode", None)
     before = dict(controller.stats) if controller is not None else {}
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()

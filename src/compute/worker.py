@@ -3,6 +3,9 @@ from __future__ import annotations
 import copy
 import gc
 import io
+import tempfile
+import uuid
+from pathlib import Path
 from contextlib import redirect_stdout
 
 import torch
@@ -20,7 +23,7 @@ from ..distributed import (
 )
 from .kv_pool import KVPool
 from .model_runner import ModelRunner
-from .models.loader import default_dtype_context, load_model, skip_param_init
+from .models.loader import init_context, load_model
 from .models.qwen3 import Qwen3ForCausalLM
 from .sampler import Sampler
 
@@ -53,25 +56,19 @@ class Worker:
         self._mem_baseline = 0
 
     def init_environment(self, init_method: str | None = None) -> None:
-        ifname = self.config.nccl_ifname or "lo"
-        set_nccl_env(ifname, disable_ib=not bool(self.config.nccl_ifname))
+        # Leave interface selection to NCCL unless an interface was configured.
+        set_nccl_env(self.config.nccl_ifname, disable_ib=not bool(self.config.nccl_ifname))
 
-        if init_method is None and self.config.master_addr in ("", "127.0.0.1", "localhost"):
-            init_method = (
-                f"file:///tmp/dzyy_vllm_rdv_{self.config.nccl_port}"
-                f"_{self.config.tp_size}_{self.config.pp_size}"
-            )
-        else:
-            init_method = init_method or (
-                f"tcp://{self.config.master_addr}:{self.config.nccl_port}"
-            )
+        if init_method is None:
+            init_method = self.local_init_method(self.config, uuid.uuid4().hex)
         init_distributed_environment(
             world_size=self.world_size,
             rank=self.rank,
             local_rank=self._device_id(),
-            backend="nccl",
+            backend="nccl" if self.world_size > 1 else "gloo",
             init_method=init_method,
         )
+        torch.cuda.set_device(self.device)
         initialize_model_parallel(self.tp_size, self.pp_size, self.tp_rank, self.pp_rank)
         self.is_last_pp = get_pp_group().is_last_rank
 
@@ -83,9 +80,17 @@ class Worker:
             )
             set_pp_layer_ranges(counts)
 
+    @staticmethod
+    def local_init_method(config: EngineConfig, suffix: str) -> str:
+        if config.world_size > 1 and config.master_addr not in ("", "127.0.0.1", "localhost"):
+            return f"tcp://{config.master_addr}:{config.nccl_port}"
+        return (Path(tempfile.gettempdir()) / f"vllm_re_rdv_{suffix}").as_uri()
+
     def _device_id(self) -> int:
         if self.config.device_ids is not None:
             return self.config.device_ids[self.rank]
+        if self.world_size == 1 and self.local_rank == 0:
+            return torch.device(self.config.device).index or 0
         return self.local_rank
 
     def initialize(self) -> None:
@@ -107,9 +112,8 @@ class Worker:
         return dt if isinstance(dt, torch.dtype) else torch.float16
 
     def _load_model(self) -> torch.nn.Module:
-        with default_dtype_context(self.dtype):
-            with skip_param_init():
-                model = Qwen3ForCausalLM(self.config.hf_config)
+        with init_context(self.dtype):
+            model = Qwen3ForCausalLM(self.config.hf_config)
         load_model(model, self.config.model)
         return model.to(dtype=self.dtype, device=self.device).eval()
 
@@ -174,6 +178,9 @@ class Worker:
         if prefix_backend is not None:
             self.config.prefix_backend = prefix_backend
         assert self.model is not None and self.sampler is not None
+        self.kv = None
+        gc.collect()
+        torch.cuda.empty_cache()
         self.kv = self._make_kv()
         self.model_runner = ModelRunner(
             self.model, self.kv, self.sampler, config=self.config, device=self.device
@@ -184,7 +191,7 @@ class Worker:
         result = self.model_runner.run_forward(sched)
         if not self.is_last_pp:
             return None
-        return result
+        return result if self.model_runner.is_driver else None
 
     def read_samples(self, n_p: int, n_d: int) -> tuple[list[int], list[int]]:
         assert self.model_runner is not None

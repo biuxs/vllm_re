@@ -205,7 +205,7 @@ class Scheduler:
             self.kv.sync_prefix(seq)
             seq.num_scheduled_tokens = 0
 
-            if is_prefill and seq.num_cached_tokens < seq.num_prompt_tokens:
+            if is_prefill and not seq.need_sample:
                 outputs.append(EngineCoreOutput(seq_id=seq.seq_id))
                 continue
 
@@ -218,7 +218,7 @@ class Scheduler:
 
             seq.append_token(token_id)
 
-            hit_eos = (not seq.ignore_eos) and token_id == self.eos
+            hit_eos = (not seq.ignore_eos) and token_id in self.eos
             hit_len = seq.num_completion_tokens >= seq.max_tokens
             if hit_eos or hit_len:
                 seq.status = SequenceStatus.FINISHED

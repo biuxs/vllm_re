@@ -137,39 +137,45 @@ class MPClient(EngineCoreClient):
         self._next = 0
 
         ctx = mp.get_context("spawn")
-        tmp = tempfile.mkdtemp(prefix="v4_dp_")
-        for r in range(self.dp_size):
-            replica_cfg = self._replica_config(r)
-            in_addr = f"ipc://{tmp}/in_{r}.ipc"
-            out_addr = f"ipc://{tmp}/out_{r}.ipc"
-            ready = ctx.Event()
-            p = ctx.Process(
-                target=run_engine_core_proc,
-                args=(),
-                kwargs=dict(
-                    config=replica_cfg,
-                    eos_token_id=eos_token_id,
-                    device=f"cuda:{replica_cfg.device_ids[0]}",
-                    dtype=dtype,
-                    in_addr=in_addr,
-                    out_addr=out_addr,
-                    ready=ready,
-                ),
-                daemon=False,
-            )
-            p.start()
-            self._procs.append(p)
-            ready.wait(timeout=60)
-            if not ready.is_set():
-                raise RuntimeError(f"DP replica {r} failed to initialize")
+        self._tmp = tempfile.TemporaryDirectory(prefix="vllm_re_dp_")
+        tmp = self._tmp.name
+        try:
+            for r in range(self.dp_size):
+                replica_cfg = self._replica_config(r)
+                in_addr = f"ipc://{tmp}/in_{r}.ipc"
+                out_addr = f"ipc://{tmp}/out_{r}.ipc"
+                ready = ctx.Event()
+                p = ctx.Process(
+                    target=run_engine_core_proc,
+                    args=(),
+                    kwargs=dict(
+                        config=replica_cfg,
+                        eos_token_id=eos_token_id,
+                        device=f"cuda:{replica_cfg.device_ids[0]}",
+                        dtype=dtype,
+                        in_addr=in_addr,
+                        out_addr=out_addr,
+                        ready=ready,
+                    ),
+                    daemon=False,
+                )
+                p.start()
+                self._procs.append(p)
+                ready.wait(timeout=60)
+                if not ready.is_set():
+                    raise RuntimeError(f"DP replica {r} failed to initialize")
 
-            in_sock = self._ctx.socket(zmq.PUSH)
-            in_sock.connect(in_addr)
-            out_sock = self._ctx.socket(zmq.PULL)
-            out_sock.connect(out_addr)
-            self._in.append(in_sock)
-            self._out.append(out_sock)
-            self._poller.register(out_sock, zmq.POLLIN)
+                in_sock = self._ctx.socket(zmq.PUSH)
+                in_sock.connect(in_addr)
+                out_sock = self._ctx.socket(zmq.PULL)
+                out_sock.connect(out_addr)
+                self._in.append(in_sock)
+                self._out.append(out_sock)
+                self._poller.register(out_sock, zmq.POLLIN)
+        except BaseException:
+            self.destroy()
+            raise
+
 
     def _replica_config(self, r: int) -> EngineConfig:
         per = self.config.tp_size * self.config.pp_size
@@ -190,14 +196,22 @@ class MPClient(EngineCoreClient):
         return replica
 
     def add_request(self, seq: Sequence) -> None:
-        self._pending.add(seq.seq_id)
+        self._check_workers()
         r = self._next
-        self._next = (self._next + 1) % self.dp_size
         req = CoreRequest(op="add", req=RequestWire.from_sequence(seq))
         self._in[r].send(self._enc.encode(req))
+        self._pending.add(seq.seq_id)
+        self._next = (self._next + 1) % self.dp_size
 
     def step(self) -> tuple[list[EngineCoreOutput], int]:
+        if not self._pending:
+            return [], 0
         return self._drain(block=True)
+
+    def _check_workers(self) -> None:
+        for rank, proc in enumerate(self._procs):
+            if not proc.is_alive():
+                raise RuntimeError(f"DP replica {rank} exited (exitcode={proc.exitcode})")
 
     def has_unfinished(self) -> bool:
         return bool(self._pending)
@@ -207,9 +221,12 @@ class MPClient(EngineCoreClient):
         metric = 0
         first = True
         while True:
-            timeout = None if (block and first) else 0
+            timeout = 100 if (block and first) else 0
             socks = dict(self._poller.poll(timeout))
             if not socks:
+                if block and first:
+                    self._check_workers()
+                    continue
                 break
             for sock in socks:
                 msg = self._dec.decode(sock.recv())
@@ -224,13 +241,17 @@ class MPClient(EngineCoreClient):
     def destroy(self) -> None:
         for sock in self._in:
             try:
-                sock.send(self._enc.encode(CoreRequest(op="shutdown")))
+                sock.send(self._enc.encode(CoreRequest(op="shutdown")), flags=zmq.NOBLOCK)
             except zmq.ZMQError:
                 pass
         for p in self._procs:
             p.join(timeout=15)
             if p.is_alive():
                 p.terminate()
+                p.join(timeout=5)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
         for s in self._in:
             s.close(0)
         for s in self._out:
@@ -238,3 +259,6 @@ class MPClient(EngineCoreClient):
         self._ctx.term()
         self._procs.clear()
         self._pending.clear()
+        self._in.clear()
+        self._out.clear()
+        self._tmp.cleanup()

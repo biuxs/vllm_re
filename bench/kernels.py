@@ -4,6 +4,7 @@ import argparse
 import statistics
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import torch
@@ -91,7 +92,7 @@ def compare(report, args, name, shape, reference, actual, wall=False, check=True
 
 
 @torch.inference_mode()
-def run(args):
+def _run(args):
     from src.compute.layers.attention import AttnInputs, AttnMetadata, Attention, attention_context
     from src.compute.layers.layernorm import RMSNorm
     from src.compute.layers.ops import rotary_embedding, silu_and_mul
@@ -350,6 +351,29 @@ def run(args):
                     report, args, name, dict(batch=n), reference_inputs, actual_inputs, wall=True
                 )
     return report
+
+
+def run(args):
+    from src.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    setup()
+    # Parallel MLP weights query the TP group even when benchmarking one GPU.
+    with TemporaryDirectory(prefix="vllm_re_kernels_") as temporary:
+        try:
+            init_distributed_environment(
+                world_size=1, rank=0, local_rank=0, backend="gloo",
+                init_method=(Path(temporary) / "rendezvous").as_uri(),
+            )
+            initialize_model_parallel(1, 1, 0, 0)
+            return _run(args)
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
 
 
 def main():

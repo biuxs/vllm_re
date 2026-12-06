@@ -36,7 +36,7 @@ def rotary_embedding(
 
 @rotary_embedding.register_fake
 def _rotary_embedding_fake(q, k, positions, cos_sin_cache, head_size):
-    return q, k
+    return torch.empty_like(q), torch.empty_like(k)
 
 
 @torch.library.custom_op("vllm::rmsnorm", mutates_args=())

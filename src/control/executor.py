@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import uuid
 from abc import ABC, abstractmethod
 
 import msgspec
@@ -74,10 +75,10 @@ class Executor(ABC):
         return None
 
 
-def _spawn_worker(config: EngineConfig, rank: int, tp_rank: int, pp_rank: int) -> None:
+def _spawn_worker(config: EngineConfig, rank: int, tp_rank: int, pp_rank: int, init_method: str) -> None:
     worker = Worker(config, rank, tp_rank, pp_rank)
     try:
-        worker.init_environment()
+        worker.init_environment(init_method)
         worker.initialize()
         dist.barrier()
         worker_loop(worker)
@@ -119,13 +120,21 @@ class UniprocExecutor(Executor):
     def __init__(self, config: EngineConfig, device: torch.device, dtype: torch.dtype) -> None:
         super().__init__(config, device, dtype)
         self.worker = Worker(config, rank=0, tp_rank=0, pp_rank=0)
-        self.worker.init_environment()
+        try:
+            self.worker.init_environment()
+        except BaseException:
+            self.worker.destroy_environment()
+            raise
 
         self._ready = False
 
     def init_kv(self) -> KVManager:
         if not self._ready:
-            self.worker.initialize()
+            try:
+                self.worker.initialize()
+            except BaseException:
+                self.worker.destroy_environment()
+                raise
             self._ready = True
         self.kv = self._kv_manager(self.worker.get_kv_cache_size())
         return self.kv
@@ -186,6 +195,7 @@ class MultiprocExecutor(Executor):
         try:
             ctx = mp.get_context("spawn")
             tp, pp = self.config.tp_size, self.config.pp_size
+            init_method = Worker.local_init_method(self.config, uuid.uuid4().hex)
 
             for pp_rank in range(pp):
                 for tp_rank in range(tp):
@@ -194,14 +204,14 @@ class MultiprocExecutor(Executor):
                         continue
                     p = ctx.Process(
                         target=_spawn_worker,
-                        args=(self.config, rank, tp_rank, pp_rank),
+                        args=(self.config, rank, tp_rank, pp_rank, init_method),
                         daemon=False,
                     )
                     p.start()
                     self._procs.append(p)
 
             driver = Worker(self.config, rank=0, tp_rank=0, pp_rank=0)
-            driver.init_environment()
+            driver.init_environment(init_method)
             driver.initialize()
 
             dist.barrier()

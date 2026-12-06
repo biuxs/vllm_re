@@ -95,7 +95,7 @@ def _run_driver(config: EngineConfig, worker: Worker, args: argparse.Namespace) 
     from src import Engine
     from src.control.executor import MultiprocExecutor
 
-    executor = MultiprocExecutor(config, torch.device("cuda:0"), worker.dtype, worker)
+    executor = MultiprocExecutor(config, worker.device, worker.dtype, worker)
     engine = Engine(config, executor=executor)
     try:
         prompt = args.prompt or "Hello, my name is"
@@ -114,7 +114,8 @@ def _run_driver(config: EngineConfig, worker: Worker, args: argparse.Namespace) 
         print(f"Output: {prompt}{text}")
     finally:
         engine.destroy()
-        executor.shutdown()
+        if config.world_size > 1:
+            executor.shutdown()
 
 
 def main() -> None:

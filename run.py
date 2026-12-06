@@ -32,6 +32,7 @@ DEFAULTS = {
     "top_k": 20,
     "enforce_eager": True,
     "torch_compile": False,
+    "enable_zos": False,
     "compile_mode": "reduce-overhead",
     "compile_dynamic": True,
     "dtype": "auto",
@@ -65,6 +66,7 @@ def _make_engine(cfg: dict) -> Engine:
             model=str(model_path),
             enforce_eager=cfg["enforce_eager"],
             torch_compile=cfg["torch_compile"],
+            enable_zos=cfg["enable_zos"],
             compile_mode=cfg["compile_mode"],
             compile_dynamic=cfg["compile_dynamic"],
             dtype=cfg["dtype"],
@@ -103,80 +105,86 @@ def _warmup(engine: Engine, prompt_lens: list[int]) -> float:
 
 def run_single(cfg: dict) -> None:
     engine = _make_engine(cfg)
-    prompt = cfg["prompt"]
-    token_ids = list(prompt) if isinstance(prompt, list) else engine.tokenizer.encode(prompt)
-    warmup_s = _warmup(engine, [len(token_ids)])
+    try:
+        prompt = cfg["prompt"]
+        token_ids = list(prompt) if isinstance(prompt, list) else engine.tokenizer.encode(prompt)
+        warmup_s = _warmup(engine, [len(token_ids)])
 
-    sp = SamplingParams(
-        temperature=cfg["temperature"],
-        top_p=cfg["top_p"],
-        top_k=cfg["top_k"],
-        max_tokens=cfg["max_new_tokens"],
-    )
-    seq = engine.add_request(token_ids, sp)
+        sp = SamplingParams(
+            temperature=cfg["temperature"],
+            top_p=cfg["top_p"],
+            top_k=cfg["top_k"],
+            max_tokens=cfg["max_new_tokens"],
+        )
+        seq = engine.add_request(token_ids, sp)
 
-    cuda_sync()
-    t0 = time.perf_counter()
-    t_first = None
-    while not seq.is_finished:
-        engine.step()
-        if t_first is None and seq.num_completion_tokens > 0:
-            cuda_sync()
-            t_first = time.perf_counter()
-    cuda_sync()
-    t_end = time.perf_counter()
+        cuda_sync()
+        t0 = time.perf_counter()
+        t_first = None
+        while not seq.is_finished:
+            engine.step()
+            if t_first is None and seq.num_completion_tokens > 0:
+                cuda_sync()
+                t_first = time.perf_counter()
+        cuda_sync()
+        t_end = time.perf_counter()
 
-    completion = seq.token_ids[seq.num_prompt_tokens :]
-    text = engine.tokenizer.decode(completion)
-    print(f"Prompt: {prompt}")
-    print(f"{prompt}{text}")
-    print_bench_report(
-        (t_first - t0) if t_first is not None else None,
-        len(completion),
-        t_end - t0,
-        decode_s=(t_end - t_first) if t_first is not None else None,
-        warmup_s=warmup_s,
-    )
+        completion = seq.token_ids[seq.num_prompt_tokens :]
+        text = engine.tokenizer.decode(completion)
+        print(f"Prompt: {prompt}")
+        print(f"{prompt}{text}")
+        print_bench_report(
+            (t_first - t0) if t_first is not None else None,
+            len(completion),
+            t_end - t0,
+            decode_s=(t_end - t_first) if t_first is not None else None,
+            warmup_s=warmup_s,
+        )
+    finally:
+        engine.destroy()
 
 
 def run_batch(cfg: dict) -> None:
     engine = _make_engine(cfg)
-    prompts = [
-        "Hello, my name is",
-        "Once upon a time",
-        "The capital of France is",
-        "In machine learning,",
-    ]
-    encoded = [engine.tokenizer.encode(p) for p in prompts]
-    warmup_s = _warmup(engine, [len(ids) for ids in encoded])
+    try:
+        prompts = [
+            "Hello, my name is",
+            "Once upon a time",
+            "The capital of France is",
+            "In machine learning,",
+        ]
+        encoded = [engine.tokenizer.encode(p) for p in prompts]
+        warmup_s = _warmup(engine, [len(ids) for ids in encoded])
 
-    sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
-    seqs = [engine.add_request(ids, sp) for ids in encoded]
+        sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
+        seqs = [engine.add_request(ids, sp) for ids in encoded]
 
-    cuda_sync()
-    t0 = time.perf_counter()
-    t_first = None
-    while engine.has_unfinished():
-        engine.step()
-        if t_first is None and any(s.num_completion_tokens > 0 for s in seqs):
-            cuda_sync()
-            t_first = time.perf_counter()
-    cuda_sync()
-    t_end = time.perf_counter()
+        cuda_sync()
+        t0 = time.perf_counter()
+        t_first = None
+        while engine.has_unfinished():
+            engine.step()
+            if t_first is None and any(s.num_completion_tokens > 0 for s in seqs):
+                cuda_sync()
+                t_first = time.perf_counter()
+        cuda_sync()
+        t_end = time.perf_counter()
 
-    n = 0
-    for p, seq in zip(prompts, seqs):
-        ids = seq.token_ids[seq.num_prompt_tokens :]
-        n += len(ids)
-        print(f"\n>>> {p}\n{engine.tokenizer.decode(ids)}")
-    print_bench_report(
-        (t_first - t0) if t_first is not None else None,
-        n,
-        t_end - t0,
-        decode_s=(t_end - t_first) if t_first is not None else None,
-        warmup_s=warmup_s,
-    )
-    print(f"Batch:  {len(prompts)} reqs, {n} completion tokens")
+        n = 0
+        for p, seq in zip(prompts, seqs):
+            ids = seq.token_ids[seq.num_prompt_tokens :]
+            n += len(ids)
+            print(f"\n>>> {p}\n{engine.tokenizer.decode(ids)}")
+        print_bench_report(
+            (t_first - t0) if t_first is not None else None,
+            n,
+            t_end - t0,
+            decode_s=(t_end - t_first) if t_first is not None else None,
+            warmup_s=warmup_s,
+        )
+        print(f"Batch:  {len(prompts)} reqs, {n} completion tokens")
+    finally:
+        engine.destroy()
 
 
 def main() -> None:
@@ -213,7 +221,7 @@ def main() -> None:
         action="store_true",
         help="固定形状重放（仅离线固定长度；新长度会重编译）",
     )
-    p.add_argument("--prefix-backend", choices=("none", "hash", "radix"), default=None)
+    p.add_argument("--prefix-backend", choices=("none", "hash"), default=None)
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--tp", type=int, default=None, help="张量并行度（机内多卡）")
     p.add_argument("--pp", type=int, default=None, help="流水线并行度（跨机/多卡）")
@@ -230,6 +238,7 @@ def main() -> None:
         default=None,
         help="逗号分隔 GPU 映射（如 1,0）；长度应为 dp×tp×pp",
     )
+    p.add_argument("--zos", action="store_true", help="启用单卡 ZOS")
     p.add_argument("--batch", action="store_true", help="运行批量推理演示")
     p.add_argument("--download", action="store_true")
     p.add_argument("--list", action="store_true")
@@ -264,6 +273,8 @@ def main() -> None:
         cfg["pp_layer_counts"] = [int(x) for x in args.pp_layer_counts.split(",")]
     if args.device_ids is not None:
         cfg["device_ids"] = [int(x) for x in args.device_ids.split(",")]
+    if args.zos:
+        cfg["enable_zos"] = True
     if args.cg:
         cfg["enforce_eager"] = False
     if args.eager:

@@ -100,7 +100,11 @@ class Engine:
 
         seq = Sequence.from_prompt(token_ids, block_size=self.block_size, sampling=sp)
         self._seqs[seq.seq_id] = seq # 登记调用者持有的 Sequence，DP 的增量按这个编号写回
-        self._client.add_request(seq)  # 交给客户端，DP=1 直调 Core，DP>1 通过 ZMQ 送入一个副本
+        try:
+            self._client.add_request(seq)  # DP=1 直调 Core，DP>1 发送给一个副本
+        except BaseException:
+            self._seqs.pop(seq.seq_id, None)
+            raise
         return seq
 
     
@@ -113,16 +117,16 @@ class Engine:
                 if seq is None:
                     continue
                 for tid in out.new_token_ids:
-                    seq.apeend_token(tid)
+                    seq.append_token(tid)
                 if out.is_finished:
                     seq.status = SequenceStatus.FINISHED
 
         finished: list[tuple[int, list[int]]] = []
-        for out  in outputs:
+        for out in outputs:
             if out.is_finished:
-                seq = self._seqs.pop(out.seq_id,None)
-                if seq is None:
-                    finished.append((out.seq_id,seq.token_ids[seq.num_prompt_tokens :]))
+                seq = self._seqs.pop(out.seq_id, None)
+                if seq is not None:
+                    finished.append((out.seq_id, seq.token_ids[seq.num_prompt_tokens :]))
         return finished, metric
 
     
@@ -146,7 +150,7 @@ class Engine:
             sps = [sampling_params for _ in prompts]
         seqs = [self.add_request(p, sp) for p, sp in zip(prompts, sps)]
         finished_text: dict[int, str] = {}
-        while not self.scheduler.is_finished():
+        while self.has_unfinished():
             outputs, _ = self.step()
             for seq_id,completion_ids in outputs:
                 finished_text[seq_id] = self.tokenizer.decode(
@@ -194,14 +198,38 @@ class Engine:
             yield tail
     
     def destroy(self) -> None:
-        """释放 executor（模型、KV 池、runner）与调度器占用的显存。"""
-        if self.async_decode is not None:
-            self.async_decode.close()
-        executor = getattr(self, "executor", None)
-        if executor is not None:
-            executor.destroy()
-        self.kv = None
-        self.scheduler = None
-        gc.collect()
+        self._client.destroy()
+        self._seqs.clear()
+
+    @property
+    def scheduler(self):
+        if not isinstance(self._client, InprocClient):
+            raise NotImplementedError(
+                "scheduler is only reachable for the in-process (dp=1) engine"
+            )
+        return self._client.engine_core.scheduler
+
+    @property
+    def last_num_cached_tokens(self) -> int:
+        if not isinstance(self._client, InprocClient):
+            return 0
+        return self._client.engine_core.last_num_cached_tokens
+
+    def reset_kv(self, prefix_backend: str | None = None) -> None:
+        if not isinstance(self._client, InprocClient):
+            raise NotImplementedError("reset_kv is only supported for dp=1")
+        if prefix_backend is not None and prefix_backend not in ("none", "hash"):
+            raise ValueError(f"invalid prefix_backend: {prefix_backend!r}")
+        core = self._client.engine_core
+        if core.has_unfinished():
+            raise RuntimeError("finish all requests before resetting KV")
+        if core.async_decode is not None and core.async_decode.pending is not None:
+            raise RuntimeError("drain in-flight decode before resetting KV")
+        core.kv = core.executor.reset_kv(prefix_backend)
+        core.scheduler = core._build_scheduler()
+        core.last_num_cached_tokens = 0
+        self._seqs.clear()
         torch.cuda.empty_cache()
-        
+
+    def has_unfinished(self) -> bool:
+        return self._client.has_unfinished()
