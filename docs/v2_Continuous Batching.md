@@ -5,7 +5,7 @@ tag v2 中，实现：
 
 ## 1. 请求状态
 
-每个请求用一个 `Sequence` 表示，关键状态在 [sequence.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/kv/sequence.py:20)：
+每个请求用一个 `Sequence` 表示，关键状态在 [sequence.py](/D:/vllm_re/vllm_re/src/kv/sequence.py:21)：
 
 ```python
 status: SequenceStatus
@@ -58,7 +58,7 @@ FINISHED
 
 ## 2. 每个 step 动态组 batch
 
-`Engine.step()` 每轮都会重新调用 [scheduler.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/engine/scheduler.py:32)：
+`Engine.step()` 每轮都会重新调用 [scheduler.py](/D:/vllm_re/vllm_re/src/engine/scheduler.py:33)：
 
 ```python
 prefills, decodes = self.scheduler.schedule()
@@ -120,7 +120,7 @@ len(prefills) + len(decodes) < self.max_num_seqs
 mix_prefill_decode = True
 ```
 
-会进入 [scheduler.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/engine/scheduler.py:163) 的 `_schedule_mixed()`：
+会进入 [scheduler.py](/D:/vllm_re/vllm_re/src/engine/scheduler.py:172) 的 `_schedule_mixed()`：
 
 ```python
 used = self._schedule_decode(prefills, decodes, 0)
@@ -208,7 +208,7 @@ for b in range(q.shape[0]):
 
 ## 6. Chunked Prefill 如何切分
 
-核心代码在 [scheduler.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/engine/scheduler.py:107)：
+核心代码在 [scheduler.py](/D:/vllm_re/vllm_re/src/engine/scheduler.py:114)：
 
 ```python
 need = seq.num_tokens - seq.num_cached_tokens
@@ -268,7 +268,7 @@ token [6:12]
 
 ## 7. ModelRunner 如何只计算当前 chunk
 
-在 [model_runner.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/engine/model_runner.py:50)：
+在 [model_runner.py](/D:/vllm_re/vllm_re/src/engine/model_runner.py:49)：
 
 ```python
 start = seq.num_cached_tokens
@@ -383,7 +383,7 @@ Q位置11 可以看 K位置0...11
 
 ## 9. 每轮结束后推进进度
 
-在 [scheduler.py](/D:/infra/dzyy-vllm-main/vllm-v2/src/engine/scheduler.py:194)：
+在 [scheduler.py](/D:/vllm_re/vllm_re/src/engine/scheduler.py:196)：
 
 ```python
 seq.num_cached_tokens += seq.num_scheduled_tokens
