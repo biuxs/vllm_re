@@ -23,7 +23,26 @@ def _shard(weight: torch.Tensor, dim: int) -> torch.Tensor:
     return weight.narrow(dim, offset, size)
 
 
-class ColumnParallelLinear(nn.Module):
+class LocalLinear(nn.Module):
+    """A rank-local matrix multiply. Subclasses own partitioning and communication."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.quantized: nn.Module | None = None
+
+    def set_quantized(self, linear: nn.Module) -> None:
+        self.register_parameter("weight", None)
+        self.quantized = linear
+
+    def local_forward(self, x: torch.Tensor, *, add_bias: bool = True) -> torch.Tensor:
+        bias = self.bias if add_bias else None
+        if self.quantized is None:
+            return torch.nn.functional.linear(x, self.weight, bias)
+        out = self.quantized(x)
+        return out if bias is None else out + bias
+
+
+class ColumnParallelLinear(LocalLinear):
     def __init__(
         self, in_size: int, out_size: int, *, bias: bool = False, gather_output: bool = True
     ):
@@ -50,14 +69,14 @@ class ColumnParallelLinear(nn.Module):
         param.data.copy_(_shard(loaded_weight, dim=0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.nn.functional.linear(x, self.weight, self.bias)
+        out = self.local_forward(x)
 
         if self.gather_output:
             return tensor_model_parallel_all_gather(out, dim=-1)
         return out
 
 
-class RowParallelLinear(nn.Module):
+class RowParallelLinear(LocalLinear):
     def __init__(
         self, in_size: int, out_size: int, *, bias: bool = False, input_is_parallel: bool = False
     ):
@@ -91,7 +110,7 @@ class RowParallelLinear(nn.Module):
             shard = self.input_size_per_partition
             x = x.narrow(-1, tp.group_rank * shard, shard).contiguous()
 
-        out = torch.nn.functional.linear(x, self.weight)
+        out = self.local_forward(x, add_bias=False)
 
         out = tensor_model_parallel_all_reduce(out)
 
@@ -100,7 +119,7 @@ class RowParallelLinear(nn.Module):
         return out
 
 
-class QKVParallelLinear(nn.Module):
+class QKVParallelLinear(LocalLinear):
     def __init__(
         self,
         hidden_size: int,
@@ -178,10 +197,10 @@ class QKVParallelLinear(nn.Module):
             self.bias.data[lo : lo + self.kv_size].copy_(shard)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.linear(x, self.weight, self.bias)
+        return self.local_forward(x)
 
 
-class MergedColumnParallelLinear(nn.Module):
+class MergedColumnParallelLinear(LocalLinear):
     def __init__(self, in_size: int, output_sizes: list[int], *, bias: bool = False):
         super().__init__()
         self.in_size = in_size
@@ -204,7 +223,7 @@ class MergedColumnParallelLinear(nn.Module):
         param.data[shard_offset : shard_offset + shard_size].copy_(_shard(loaded_weight, dim=0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.linear(x, self.weight, self.bias)
+        return self.local_forward(x)
 
 
 def _default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:

@@ -1,0 +1,12 @@
+torch==2.13.0
+vllm==0.32.0
+flashinfer-python==0.7.0.post1
+tilelang==0.1.12
+transformers==5.19.0
+safetensors==0.8.0
+triton==3.7.1
+numpy
+pyyaml
+huggingface-hub
+tqdm
+pytest

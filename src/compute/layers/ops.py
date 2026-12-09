@@ -1,12 +1,10 @@
 import torch
-from flashinfer import apply_rope_with_cos_sin_cache as _flashinfer_rope
-from flashinfer.activation import silu_and_mul as _flashinfer_silu_and_mul
-from flashinfer.norm import fused_add_rmsnorm as _flashinfer_fused_rmsnorm
-from flashinfer.norm import rmsnorm as _flashinfer_rmsnorm
 
 
 @torch.library.custom_op("vllm::silu_and_mul", mutates_args=())# 注册融合 SiLU 门控乘法，算子返回新张量
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
+    from flashinfer.activation import silu_and_mul as _flashinfer_silu_and_mul
+
     return _flashinfer_silu_and_mul(x)
 
 
@@ -23,6 +21,8 @@ def rotary_embedding(
     cos_sin_cache: torch.Tensor,
     head_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from flashinfer import apply_rope_with_cos_sin_cache as _flashinfer_rope
+
     n, n_qh = q.shape[:2]
     n_kh = k.shape[1]
 
@@ -41,6 +41,8 @@ def _rotary_embedding_fake(q, k, positions, cos_sin_cache, head_size):
 
 @torch.library.custom_op("vllm::rmsnorm", mutates_args=())
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    from flashinfer.norm import rmsnorm as _flashinfer_rmsnorm
+
     flat = x.reshape(-1, weight.shape[0])
     return _flashinfer_rmsnorm(flat, weight, eps, enable_pdl=False).view(x.shape)
 
@@ -54,6 +56,8 @@ def _rmsnorm_fake(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
 def fused_add_rmsnorm(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> None:
+    from flashinfer.norm import fused_add_rmsnorm as _flashinfer_fused_rmsnorm
+
     _flashinfer_fused_rmsnorm(x, residual, weight, eps, enable_pdl=False)
 
 

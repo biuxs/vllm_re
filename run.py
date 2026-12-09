@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 HERE = Path(__file__).resolve().parent
 
 from src.cli import (
+    add_quantization_args,
     cuda_sync,
     drain_engine,
     handle_hub_cli,
@@ -36,6 +37,9 @@ DEFAULTS = {
     "compile_mode": "reduce-overhead",
     "compile_dynamic": True,
     "dtype": "auto",
+    "quantization": None,
+    "kv_cache_dtype": "auto",
+    "fp8_backend": "auto",
     "context_len": 4096,
     "max_num_seqs": 256,
     "max_num_batched_tokens": 8192,
@@ -70,6 +74,9 @@ def _make_engine(cfg: dict) -> Engine:
             compile_mode=cfg["compile_mode"],
             compile_dynamic=cfg["compile_dynamic"],
             dtype=cfg["dtype"],
+            quantization=cfg["quantization"],
+            kv_cache_dtype=cfg["kv_cache_dtype"],
+            fp8_backend=cfg["fp8_backend"],
             context_len=cfg["context_len"],
             max_num_seqs=cfg["max_num_seqs"],
             max_num_batched_tokens=cfg["max_num_batched_tokens"],
@@ -222,6 +229,7 @@ def main() -> None:
         help="固定形状重放（仅离线固定长度；新长度会重编译）",
     )
     p.add_argument("--prefix-backend", choices=("none", "hash"), default=None)
+    add_quantization_args(p)
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--tp", type=int, default=None, help="张量并行度（机内多卡）")
     p.add_argument("--pp", type=int, default=None, help="流水线并行度（跨机/多卡）")
@@ -260,6 +268,9 @@ def main() -> None:
             "top_p",
             "top_k",
             "prefix_backend",
+            "quantization",
+            "kv_cache_dtype",
+            "fp8_backend",
             "max_num_seqs",
         ),
     )

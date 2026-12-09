@@ -119,6 +119,21 @@ def initialize_model_parallel(tp_size: int, pp_size: int, tp_rank: int, pp_rank:
         dist.barrier(group=PP.device_group)
 
 
+@contextmanager
+def single_rank():
+    """Resolve rank-local layers for offline work without initializing a transport."""
+    global WORLD
+    if WORLD is not None or TP is not None or PP is not None or dist.is_initialized():
+        raise RuntimeError("Offline single-rank work requires a fresh process group")
+    WORLD = Group([0], 0)
+    try:
+        initialize_model_parallel(1, 1, 0, 0)
+        yield
+    finally:
+        destroy_model_parallel()
+        WORLD = None
+
+
 def _create_subgroup(rank_lists: list[list[int]], world: Group) -> Group:
     selected = None
     for ranks in rank_lists:
@@ -221,4 +236,3 @@ def set_nccl_env(ifname: str = "", *, disable_ib: bool = False) -> None:
         _set("NCCL_NET_GDR_LEVEL", "5")
     _set("NCCL_DEBUG", "WARN")
     _set("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
-    

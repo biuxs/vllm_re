@@ -9,6 +9,12 @@ import yaml
 _WARMUP_ITERS = 3
 
 
+def add_quantization_args(parser) -> None:
+    parser.add_argument("--quantization", choices=("none", "fp8", "nvfp4", "gptq"))
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "fp8"))
+    parser.add_argument("--fp8-backend", choices=("auto", "reference"))
+
+
 def load_config(path: Path, defaults: dict) -> dict:
     if path.is_file():
         with open(path, encoding="utf-8") as f:

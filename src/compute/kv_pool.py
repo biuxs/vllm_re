@@ -24,6 +24,7 @@ class KVPool:
         block_size: int,
         device: torch.device,
         dtype: torch.dtype,
+        cache_dtype: str = "auto",
     ) -> None:
         if num_blocks <= 0:
             raise ValueError(f"num_blocks must be > 0, got {num_blocks}")
@@ -32,10 +33,12 @@ class KVPool:
         self.block_size = block_size
         self.device = device
         self.dtype = dtype
+        self.cache_dtype = cache_dtype
+        self.storage = None
         self.kv_cache = self._alloc_pool(hf_config, num_blocks, block_size, device, dtype)
 
-    @staticmethod
     def _alloc_pool(
+        self,
         hf: PretrainedConfig,
         num_blocks: int,
         block_size: int,
@@ -43,8 +46,14 @@ class KVPool:
         dtype: torch.dtype,
     ) -> torch.Tensor:
         layers, nkv, hd = get_kv_dims(hf)
-        block_bytes = 2 * layers * block_size * nkv * hd * dtype.itemsize
-        kv = torch.empty(2, layers, num_blocks, block_size, nkv, hd, dtype=dtype, device=device)
+        block_bytes = self.block_bytes(hf, block_size, dtype, self.cache_dtype)
+        if self.cache_dtype == "fp8":
+            from ..cache.storage import FP8KVStorage
+
+            self.storage = FP8KVStorage(layers, num_blocks, block_size, nkv, hd, device)
+            kv = self.storage.pool
+        else:
+            kv = torch.empty(2, layers, num_blocks, block_size, nkv, hd, dtype=dtype, device=device)
         print(
             f"KV pool: {num_blocks} blocks × {block_size} tok "
             f"({num_blocks * block_bytes / (1024**3):.2f} GiB)"
@@ -54,6 +63,12 @@ class KVPool:
     @property
     def num_blocks_total(self) -> int:
         return self.num_blocks
+
+    @staticmethod
+    def block_bytes(hf, block_size, dtype, cache_dtype):
+        layers, heads, dim = get_kv_dims(hf)
+        head_bytes = dim + 4 if cache_dtype == "fp8" else dim * dtype.itemsize
+        return 2 * layers * block_size * heads * head_bytes
 
     @classmethod
     def auto_num_blocks(
@@ -65,11 +80,11 @@ class KVPool:
         device: torch.device,
         gpu_memory_utilization: float,
         reserve_bytes: int = 0,
+        cache_dtype: str = "auto",
     ) -> int:
         torch.cuda.empty_cache()
         torch.cuda.synchronize(device)
-        layers, nkv, hd = get_kv_dims(hf)
-        block_bytes = 2 * layers * block_size * nkv * hd * dtype.itemsize
+        block_bytes = cls.block_bytes(hf, block_size, dtype, cache_dtype)
         free, total = torch.cuda.mem_get_info(device)
         available = int(total * gpu_memory_utilization) - (total - free)
         available -= reserve_bytes

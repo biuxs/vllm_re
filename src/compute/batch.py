@@ -149,7 +149,9 @@ class Batch:
             self.block_tables[bs:pad_to].fill_(-1)
         self._record_upload()
 
-    def build_prefill(self, seqs: list[SeqSchedule]) -> tuple[int, int, int, bool]:
+    def build_prefill(
+        self, seqs: list[SeqSchedule], *, use_block_tables: bool = False,
+    ) -> tuple[int, int, int, bool]:
         self._wait_upload()
         ids = self._pre_ids_np
         positions = self._pre_pos_np
@@ -186,7 +188,7 @@ class Batch:
 
         has_cache = int(cu_k[bs]) > int(cu_q[bs])
         sid = tuple(s.seq_id for s in seqs)
-        if has_cache:
+        if has_cache or use_block_tables:
             self._sync_block_tables(seqs, sid)
         else:
             self._gpu_bt_ids = ()

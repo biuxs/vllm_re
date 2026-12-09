@@ -33,6 +33,11 @@ class ModelRunner:
         self.dtype = kv.dtype
         self.hidden_size = config.hf_config.hidden_size
         self._meta = AttnMetadata(kv_cache=self.kv_cache)
+        self.paged_prefill = kv.storage is not None
+        if self.paged_prefill:
+            from ..cache.attention import FP8KVMetadata
+
+            self._meta = FP8KVMetadata(kv_cache=self.kv_cache, storage=kv.storage)
 
         pp = get_pp_group()
         tp = get_tp_group()
@@ -193,13 +198,15 @@ class ModelRunner:
             cu_seqlens_k=self.batch.cu_seqlens_k[: bs + 1],
             max_seqlen_q=max_q,
             max_seqlen_k=max_k,
-            block_tables=self.batch.block_tables[:bs] if has_cache else None,
+            block_tables=self.batch.block_tables[:bs] if has_cache or self.paged_prefill else None,
         )
 
     def _run_prefill(self, seqs: list[SeqSchedule]):
         if not seqs:
             return None
-        n_tokens, max_q, max_k, has_cache = self.batch.build_prefill(seqs)
+        n_tokens, max_q, max_k, has_cache = self.batch.build_prefill(
+            seqs, use_block_tables=self.paged_prefill,
+        )
         bs = len(seqs)
         it = self._recv_intermediate(n_tokens) if not self.is_first_pp else None
 
@@ -212,6 +219,7 @@ class ModelRunner:
                     self.batch.cu_seqlens_q[: bs + 1],
                     max_q,
                     it,
+                    self.batch.block_tables[:bs] if self.paged_prefill else None,
                 )
         else:
             with attention_context(self._meta):
@@ -288,7 +296,8 @@ class ModelRunner:
         return "max-autotune-no-cudagraphs"
 
     def _prefill_forward(
-        self, input_ids, positions, slot_mapping, cu_seqlens, max_seqlen, intermediate_tensors
+        self, input_ids, positions, slot_mapping, cu_seqlens, max_seqlen, intermediate_tensors,
+        block_tables=None,
     ):
         attn = AttnInputs(
             slot_mapping=slot_mapping,
@@ -297,6 +306,7 @@ class ModelRunner:
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            block_tables=block_tables,
         )
         return self.model(input_ids, positions, attn, intermediate_tensors)
 
@@ -312,10 +322,16 @@ class ModelRunner:
         cu = torch.tensor([0, n], dtype=torch.int32, device=self.device)
         sm = torch.arange(n, dtype=torch.int32, device=self.device)
         it = self._make_pp_buffer(n) if not self.is_first_pp else None
+        tables = None
+        if self.paged_prefill:
+            tables = torch.full((1, self.batch.max_blocks), -1, dtype=torch.int32, device=self.device)
+            pages = (n + self.block_size - 1) // self.block_size
+            tables[0, :pages] = torch.arange(pages, device=self.device, dtype=torch.int32)
         with attention_context(self._meta), torch.inference_mode():
-            fn(ids, pos, sm, cu, n, it)
+            fn(ids, pos, sm, cu, n, it, tables)
         torch.cuda.synchronize()
-        self.kv_cache.zero_()
+        if not self.paged_prefill:
+            self.kv_cache.zero_()
         return fn
 
     def destroy(self) -> None:

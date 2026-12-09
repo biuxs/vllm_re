@@ -14,6 +14,8 @@ torch_compile: false  # true=prefill 首 chunk 走 torch.compile（性能档）�
 compile_mode: "reduce-overhead"  # default / reduce-overhead / max-autotune
 compile_dynamic: true   # true=符号形状（一次编译覆盖任意长度，在线服务推荐）；false=固定形状重放（新长度会重编译）
 dtype: "auto"           # 显式填 float16 / bfloat16 可覆盖；auto 通常落到 float16
+quantization: null       # null=自动识别 checkpoint，也可选 none / fp8 / nvfp4 / gptq
+fp8_backend: "auto"     # auto=TileLang，reference=PyTorch 解码对照
 context_len: 4096
 
 # --- 调度器 ---
@@ -23,6 +25,7 @@ mix_prefill_decode: true
 
 # --- KV Cache ---
 kvcache_block_size: 256  # FA2 paged 要求 256 的倍数
+kv_cache_dtype: "auto"  # auto=跟随模型精度，fp8=每 token、每 KV head 独立缩放
 prefix_backend: "hash"   # none / hash
 gpu_memory_utilization: 0.85  # 开 CG+compile 时可调低至 0.8，避免小显存 OOM
 num_kvcache_blocks: 0    # 0=自动计算

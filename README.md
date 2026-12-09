@@ -245,6 +245,18 @@ Qwen3ForCausalLM          # 表征与词表投影分离
 
 ## 快速开始
 
+在 Linux 上复现下文的 RTX 5090 环境时，用 Python 3.12 创建虚拟环境并安装 [CUDA 依赖](requirements-cuda.txt)。FlashAttention 2.8.3.post2 需单独安装与 PyTorch 2.13 和 CUDA 13.0 匹配的构建。
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements-cuda.txt
+# 使用已有 CUDA 13.0 工具链时，填入其实际路径
+export VLLM_RE_CUDA_HOME=/path/to/cuda-13.0
+source scripts/activate_cuda.sh
+```
+
+激活脚本默认使用 `.install/build-deps/nvidia/cu13` 和 GCC/G++ 13，并让 TileLang 和 FlashInfer 从同一工具链读取 `nvcc` 和 CUDA 头文件。使用项目内模型时，传入 `--model models/Qwen3-0.6B`。
+
 ```bash
 # 下载模型（默认缓存到 ~/huggingface）
 python run.py --download
@@ -270,3 +282,50 @@ python run.py --list
 python bench/run.py e2e --model "$MODEL" --batches 1 8 32 --prompt-lengths 128 1024
 python bench/run.py decode --model "$MODEL" --batches 1 8 32 --prompt-lengths 128 --output-tokens 128
 ```
+
+## 量化功能验证（2026-12-08）
+
+本地 CPU 环境使用 PyTorch 2.8.0+cpu、Transformers 4.55.0。Python 静态编译和四个 CLI 的 `--help` 检查通过，两个分页 KV 测试函数直接调用通过。合成两层 Qwen3 模型的回归脚本通过 FP8 在线编码、原生 checkpoint 往返、LM Head、FP8 KV 页字节数、GPTQ CPU 打包与加载、FP8 TP/PP 分片以及 NVFP4 scale 分片检查。
+
+5090 单卡验证环境为 Python 3.12.13、PyTorch 2.13.0+cu130、FlashAttention 2.8.3.post2、FlashInfer 0.7.0.post1、TileLang 0.1.12、vLLM 0.32.0。Qwen3-0.6B 官方权重及 tokenizer 文件通过校验。远端虚拟环境通过依赖一致性与算子导入检查，分页 KV 测试在该环境中由 pytest 执行，2 项通过。
+
+### 权重量化算子验证（RTX 5090）
+
+使用 Qwen3-0.6B 的 O 投影形状（N=1024、K=2048）、合成 BF16 权重和输入，CUDA Graph 计时，六次交替测量取中位数。数值检查以各方案解码后的权重执行 BF16 Linear 为参照，要求相对 L2 误差小于 0.015。INT4 微基准使用 RTN 构造的权重，经 Marlin 执行。
+
+| 输入 token 数 M | BF16（μs） | FP8 W8A16（μs） | FP8 相对 L2 | GPTQ/Marlin INT4（μs） | INT4 相对 L2 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.88 | 2.34 | 0.002508 | 7.18 | 0.000000 |
+| 3 | 7.95 | 3.84 | 0.002330 | 7.18 | 0.000030 |
+| 8 | 8.19 | 3.62 | 0.002296 | 7.18 | 0.000053 |
+
+FP8 与 Marlin 的三个形状均通过数值验证。重复访问同一权重可能命中 L2 缓存，计时范围为单个投影。NVFP4 使用 FlashInfer 0.7.0.post1 的 `cute-dsl` 后端，加载时将权重重排为该后端的布局。相同 O 投影在 M=1、3、8、32、33、64 时均通过，最大相对 L2 误差为 0.003156。
+
+### FP8 KV Cache 验证（RTX 5090）
+
+每个 token 的每个 KV head 独立保存 FP8 数据及 FP32 scale。测试使用 16 个 query heads、8 个 KV heads、head dim=128、256 token/页以及非连续物理页映射，两次 CUDA Graph 采样取中位数。编码数据及 scale 通过精确比较，Attention 与独立 SDPA 对照满足 `rtol=0.04`、`atol=0.015`。
+
+| 场景 | BF16 KV 字节 | FP8 KV 字节 | 存储减少 | 最大绝对误差 | 编码写入（μs） | Attention（μs） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 路，256 token，单 query | 1,048,576 | 540,672 | 48.44% | 0.001010 | 1.29 | 6.41 |
+| 8 路，2048 token，混合 query 长度 1×7、505×1 | 67,108,864 | 34,603,008 | 48.44% | 0.001109 | 3.85 | 166.75 |
+
+### Qwen3-0.6B 端到端验证（RTX 5090）
+
+`decode8` 使用 8 并发、128 个输入 token、128 个输出 token、12 个 KV 页和每轮 256 token 的调度预算。各配置预热 1 轮、测量 2 轮，表中取中位数。BF16 eager 的上下文上限为 512，其余为 4096。每轮都生成了预期的 1024 个 token，同一配置两轮输出摘要一致。
+
+| 权重 / KV | 执行模式 | 输出 tok/s | TTFT P50（ms） | TPOT P50（ms） |
+| --- | --- | ---: | ---: | ---: |
+| BF16 / BF16 | eager | 382.00 | 111.89 | 19.913 |
+| FP8 / BF16 | eager | 323.29 | 98.82 | 23.815 |
+| NVFP4 / BF16 | eager | 281.93 | 149.81 | 27.203 |
+| GPTQ / BF16 | eager | 448.64 | 68.20 | 17.169 |
+| BF16 / FP8 | eager | 624.41 | 55.25 | 12.275 |
+| BF16 / BF16 | CUDA Graph | 2,912.73 | 36.88 | 2.448 |
+| NVFP4 / BF16 | CUDA Graph | 3,151.63 | 80.96 | 1.896 |
+| GPTQ / BF16 | CUDA Graph | 3,477.77 | 45.22 | 1.935 |
+| FP8 / FP8 | ZOS | 3,307.93 | 97.93 | 1.719 |
+
+FP8 和 NVFP4 原生 checkpoint 导出、回载后，`decode8` 的输出摘要分别与在线量化一致。FlashInfer 0.7.0.post1 在显存中保留 NVFP4 重排副本，因此运行时同时计入原始压缩权重和重排缓冲区。GPTQ 用 8 条文本（235 token）校准，导出的 checkpoint 在 eager 和 CUDA Graph 下产生相同的输出摘要。FP8 权重与 FP8 KV 组合也通过 `long8`（8 并发，2048 输入和 128 输出）。本轮覆盖功能验证与短跑计时，量化后的任务质量和多卡运行仍待验证。
+
+FP8、Marlin 和 FP8 KV 微基准的源码 SHA-256 为 `7318a17ab4ec6d3c5176e210d9334c8fcbb9bf6b0197b385d8690dbec3d81656`，NVFP4 复测和端到端测试的源码 SHA-256 为 `1ace6ed11776e6638ad431db4f2919ceef0fb57145366bc10487470750e09e3a`。两批基准源码 SHA-256 均为 `a36eae24ddd14cb8a117022c7649bfc7354705561c050d386e278c687989cd0f`。原始结果保存在测试机项目内 `.install/test-out/`。

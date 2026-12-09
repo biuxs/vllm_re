@@ -53,6 +53,7 @@ class Worker:
         self.model: torch.nn.Module | None = None
         self.is_last_pp = False
         self.model_runner: ModelRunner | None = None
+        self.quantization_report: dict | None = None
         self._mem_baseline = 0
 
     def init_environment(self, init_method: str | None = None) -> None:
@@ -95,6 +96,10 @@ class Worker:
 
     def initialize(self) -> None:
         model = self._load_model()
+        if self.config.kv_cache_dtype == "fp8":
+            from ..cache.attention import install_fp8_kv_attention
+
+            install_fp8_kv_attention(model)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         self.model = model
@@ -112,21 +117,30 @@ class Worker:
         return dt if isinstance(dt, torch.dtype) else torch.float16
 
     def _load_model(self) -> torch.nn.Module:
+        if self.config.quantization != "none":
+            from ..loading import load_model as load_quantized_model
+
+            model, self.quantization_report = load_quantized_model(self.config, self.device, self.dtype)
+            return model
         with init_context(self.dtype):
             model = Qwen3ForCausalLM(self.config.hf_config)
         load_model(model, self.config.model)
         return model.to(dtype=self.dtype, device=self.device).eval()
 
-    def _probe_cg_footprint(self) -> int:
-        probe_config = copy.copy(self.config)
-        probe_config.torch_compile = False
-        kv = KVPool(
+    def _allocate_kv(self, num_blocks: int) -> KVPool:
+        return KVPool(
             self.config.hf_config,
-            num_blocks=8,
+            num_blocks=num_blocks,
             block_size=self.config.block_size,
             device=self.device,
             dtype=self.dtype,
+            cache_dtype=self.config.kv_cache_dtype,
         )
+
+    def _probe_cg_footprint(self) -> int:
+        probe_config = copy.copy(self.config)
+        probe_config.torch_compile = False
+        kv = self._allocate_kv(8)
         with redirect_stdout(io.StringIO()):
             runner = ModelRunner(
                 self.model, kv, self.sampler, config=probe_config, device=self.device
@@ -152,6 +166,7 @@ class Worker:
                 device=self.device,
                 gpu_memory_utilization=self.config.gpu_memory_utilization,
                 reserve_bytes=reserve,
+                cache_dtype=self.config.kv_cache_dtype,
             )
             self.config.num_kvcache_blocks = num_blocks
             if use_cg:
@@ -159,13 +174,7 @@ class Worker:
                     f"CG footprint measured: {reserve / 2**30:.3f} GiB; "
                     f"KV pool sized to remainder ({num_blocks} blocks)"
                 )
-        return KVPool(
-            self.config.hf_config,
-            num_blocks=num_blocks,
-            block_size=self.config.block_size,
-            device=self.device,
-            dtype=self.dtype,
-        )
+        return self._allocate_kv(num_blocks)
 
     def get_kv_cache_size(self) -> int:
         assert self.kv is not None, "initialize() must be called first"

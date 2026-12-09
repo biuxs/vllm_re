@@ -5,11 +5,6 @@ from typing import NamedTuple, Optional
 import torch
 from torch import nn
 
-from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
-
-from ..kv_ops import store_kvcache
-
-
 class AttnInputs(NamedTuple):
     slot_mapping: torch.Tensor
     is_prefill: bool
@@ -26,6 +21,11 @@ class AttnMetadata:
 
 
 _ATTN_META: Optional[AttnMetadata] = None
+
+
+def get_attention_metadata() -> AttnMetadata:
+    assert _ATTN_META is not None, "attention_context() not active"
+    return _ATTN_META
 
 @contextmanager
 def attention_context(meta:AttnMetadata):
@@ -55,8 +55,11 @@ def attention(
     num_kv_heads: int,
     head_dim: int,
 ) -> torch.Tensor:
-    meta = _ATTN_META
-    assert meta is not None, "attention_context() not active"
+    from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+    from ..kv_ops import store_kvcache
+
+    meta = get_attention_metadata()
     pool = meta.kv_cache
     k_cache = pool[0, layer_id]
     v_cache = pool[1, layer_id]

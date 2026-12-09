@@ -45,6 +45,9 @@ class EngineConfig:
     device_ids: list[int] | None = None
     nccl_ifname: str = ""
     pp_layer_counts: list[int] | None = None
+    quantization: str | None = None
+    kv_cache_dtype: str = "auto"
+    fp8_backend: str = "auto"
     hf_config: PretrainedConfig = field(init=False)
 
     def __post_init__(self) -> None:
@@ -71,6 +74,17 @@ class EngineConfig:
                 f"prefix_backend must be none|hash, got {self.prefix_backend!r}"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        from .loading.metadata import resolve_quantization
+
+        self.quantization = resolve_quantization(self.model, self.hf_config, self.quantization)
+        if self.quantization != "none":
+            if self.dtype not in ("auto", "bfloat16"):
+                raise ValueError("Quantized weights require BF16 activations")
+            self.dtype = "bfloat16"
+        if self.kv_cache_dtype not in ("auto", "fp8"):
+            raise ValueError("kv_cache_dtype must be auto or fp8")
+        if self.fp8_backend not in ("auto", "reference"):
+            raise ValueError("fp8_backend must be auto or reference")
         if self.pp_layer_counts is not None and (
             len(self.pp_layer_counts) != self.pp_size
             or any(count <= 0 for count in self.pp_layer_counts)

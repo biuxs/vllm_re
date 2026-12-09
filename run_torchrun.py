@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import EngineConfig, SamplingParams
+from src.cli import add_quantization_args
 
 DEFAULTS = {
     "model": "Qwen3-0.6B",
@@ -28,6 +29,9 @@ DEFAULTS = {
     "gpu_memory_utilization": 0.85,
     "num_kvcache_blocks": 0,
     "dtype": "auto",
+    "quantization": None,
+    "kv_cache_dtype": "auto",
+    "fp8_backend": "auto",
     "enforce_eager": True,
     "torch_compile": False,
     "compile_mode": "reduce-overhead",
@@ -77,6 +81,9 @@ def _load_config(args: argparse.Namespace) -> EngineConfig:
         pp_layer_counts=pp_layer_counts,
         device_ids=device_ids,
         dtype=cfg["dtype"],
+        quantization=args.quantization if args.quantization is not None else cfg["quantization"],
+        kv_cache_dtype=args.kv_cache_dtype or cfg["kv_cache_dtype"],
+        fp8_backend=args.fp8_backend or cfg["fp8_backend"],
         context_len=cfg["context_len"],
         max_num_seqs=cfg["max_num_seqs"],
         max_num_batched_tokens=cfg["max_num_batched_tokens"],
@@ -122,6 +129,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="vllm-v4 torchrun 多机多卡入口")
     p.add_argument("--config", default=None)
     p.add_argument("--model", default=None)
+    add_quantization_args(p)
     p.add_argument("--tp", type=int, default=1)
     p.add_argument("--pp", type=int, default=1)
     p.add_argument("--prompt", default=None)

@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "suite",
-        choices=["e2e", "decode", "mixed", "kernels", "loading", "reference", "compare", "profile"],
+        choices=["e2e", "decode", "mixed", "kernels", "loading", "reference", "compare", "profile", "quantization"],
     )
     # Specialist tools keep their own focused argument sets.
     import sys
@@ -21,11 +21,13 @@ def main():
         "reference",
         "compare",
         "profile",
+        "quantization",
     ]:
         import importlib
 
         suite = sys.argv.pop(1)
-        module = importlib.import_module("profiling" if suite == "profile" else suite)
+        entry = {"profile": "profiling", "quantization": "bench.quantization.run"}.get(suite, suite)
+        module = importlib.import_module(entry)
         module.main()
         return
     parser.add_argument("--model", type=Path, required=True, help="local Qwen3 checkpoint")

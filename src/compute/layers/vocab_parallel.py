@@ -3,6 +3,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from .linear import LocalLinear
+
 from ...distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
@@ -75,7 +77,7 @@ class VocabParallelEmbedding(nn.Module):
         return tensor_model_parallel_all_reduce(out)
 
 
-class ParallelLMHead(nn.Module):
+class ParallelLMHead(LocalLinear):
     def __init__(self, hidden_size: int, vocab_size: int, *, bias: bool = False):
         super().__init__()
         tp = get_tp_group()
@@ -102,7 +104,7 @@ class ParallelLMHead(nn.Module):
         _load_weight(param, loaded_weight, padded_vocab=self.padded_vocab_size)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits = torch.nn.functional.linear(hidden_states, self.weight, self.bias)
+        logits = self.local_forward(hidden_states)
         logits = tensor_model_parallel_all_gather(logits, dim=-1)
         return logits[..., : self.vocab_size]
 
@@ -110,7 +112,7 @@ class ParallelLMHead(nn.Module):
         tp = get_tp_group()
         per = self.output_size_per_partition
 
-        local_logits = torch.nn.functional.linear(hidden_states, self.weight, self.bias)
+        local_logits = self.local_forward(hidden_states)
 
         pad_start = max(0, self.vocab_size - self.vocab_start_index)
         if pad_start < per:
