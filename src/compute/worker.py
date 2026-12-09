@@ -135,6 +135,7 @@ class Worker:
             device=self.device,
             dtype=self.dtype,
             cache_dtype=self.config.kv_cache_dtype,
+            max_num_seqs=self.config.max_num_seqs,
         )
 
     def _probe_cg_footprint(self) -> int:
@@ -158,7 +159,14 @@ class Worker:
         if self.config.num_kvcache_blocks > 0:
             num_blocks = self.config.num_kvcache_blocks
         else:
-            reserve = self._probe_cg_footprint() if use_cg else 0
+            if use_cg:
+                reserve = self._probe_cg_footprint()
+            elif self.config.kv_cache_dtype == "fp8":
+                reserve = KVPool.decode_workspace_bytes(
+                    self.config.hf_config, self.config.max_num_seqs
+                )
+            else:
+                reserve = 0
             num_blocks = KVPool.auto_num_blocks(
                 self.config.hf_config,
                 block_size=self.config.block_size,

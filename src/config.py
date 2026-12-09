@@ -6,6 +6,23 @@ from dataclasses import dataclass, field
 from transformers import AutoConfig, PretrainedConfig
 
 
+def validate_tensor_parallel_heads(
+    num_attention_heads: int, num_key_value_heads: int, tp_size: int
+) -> None:
+    if num_attention_heads <= 0 or num_key_value_heads <= 0 or tp_size <= 0:
+        raise ValueError("attention heads, key/value heads, and tp_size must be positive")
+    if num_attention_heads % tp_size:
+        raise ValueError(
+            f"num_attention_heads ({num_attention_heads}) must be divisible by "
+            f"tp_size ({tp_size})"
+        )
+    if max(tp_size, num_key_value_heads) % min(tp_size, num_key_value_heads):
+        raise ValueError(
+            f"tp_size ({tp_size}) must divide num_key_value_heads "
+            f"({num_key_value_heads}), or be divisible by it when KV heads are replicated"
+        )
+
+
 @dataclass
 class EngineConfig:
     """引擎配置：调度器 / 内存 / 算子 / 采样参数。"""
@@ -74,6 +91,11 @@ class EngineConfig:
                 f"prefix_backend must be none|hash, got {self.prefix_backend!r}"
             )
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        validate_tensor_parallel_heads(
+            self.hf_config.num_attention_heads,
+            self.hf_config.num_key_value_heads,
+            self.tp_size,
+        )
         from .loading.metadata import resolve_quantization
 
         self.quantization = resolve_quantization(self.model, self.hf_config, self.quantization)

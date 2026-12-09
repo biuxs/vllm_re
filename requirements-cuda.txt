@@ -7,6 +7,7 @@ safetensors==0.8.0
 triton==3.7.1
 numpy
 pyyaml
+msgspec
 huggingface-hub
 tqdm
 pytest

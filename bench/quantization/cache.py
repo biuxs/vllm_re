@@ -30,7 +30,8 @@ def main():
     parser.add_argument("--official", action="store_true")
     parser.add_argument("--out", type=Path, default=OUT / "cache.json")
     args = parser.parse_args()
-    from src.cache.kernels import decode_splits, paged_attention, quantize_store
+    from src.cache.kernels import paged_attention, quantize_store
+    from src.cache.storage import decode_splits
 
     if (
         min(

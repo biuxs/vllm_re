@@ -14,7 +14,7 @@ def decode(W, tile, row, start, bn, bk, n, k):
 
 
 @tilelang.jit
-def matmul(n, k, bm, bn, bk, split):
+def matmul(n, k, bm, bn, bk, split, full_input_tiles):
     m = T.dynamic("m")
 
     @T.prim_func
@@ -32,13 +32,13 @@ def matmul(n, k, bm, bn, bk, split):
             T.clear(acc)
             for step in T.Pipelined(T.ceildiv(k, bk * split), num_stages=2):
                 start = (step * split + ps) * bk
-                if bm == 16:
+                if full_input_tiles:
+                    T.copy(X[pm * bm, start], xs)
+                else:
                     for i, j in T.Parallel(bm, bk):
                         xs[i, j] = T.if_then_else(
                             (pm * bm + i < m) & (start + j < k), X[pm * bm + i, start + j], 0
                         )
-                else:
-                    T.copy(X[pm * bm, start], xs)
                 decode(W, weights, pn * bn, start, bn, bk, n, k)
                 T.gemm(xs, weights, acc, transpose_B=True)
             for i, j in T.Parallel(bm, bn):
@@ -113,7 +113,8 @@ def _linear(x: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor, out: to
     split = 1 if large else max(1, min(limit, (target + grid - 1) // grid))
     split = 1 << (split - 1).bit_length()
     partial = torch.empty(split * m * n if split > 1 else 1, device=x.device, dtype=torch.float32)
-    matmul(n, k, bm, bn, bk, split)(x, weight, scales, partial, out)
+    full_input_tiles = large and m % bm == 0 and k % bk == 0
+    matmul(n, k, bm, bn, bk, split, full_input_tiles)(x, weight, scales, partial, out)
 
 
 @_linear.register_fake

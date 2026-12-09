@@ -2,11 +2,6 @@ import tilelang
 import tilelang.language as T
 
 
-def decode_splits(batch, kv_heads):
-    grid = batch * kv_heads
-    return 64 if grid < 16 else 16 if grid <= 128 else 4
-
-
 @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False})
 def quantize_store(heads, dim, k_stride, v_stride, dtype):
     tokens, capacity = T.dynamic("tokens"), T.dynamic("capacity")

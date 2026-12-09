@@ -23,8 +23,12 @@ def repack(weight, scales):
     load_backend()
     k, n = weight.shape[0] * 8, weight.shape[1]
     packed = torch.ops._C.gptq_marlin_repack(weight.contiguous(), k, n, 4, False)
-    permutation = [i + 8 * j for i in range(8) for j in range(8)]
-    return packed, scales.reshape(-1, 64)[:, permutation].reshape(-1, n).contiguous()
+    if scales.shape[0] == 1:
+        # Marlin uses the channelwise layout when a rank owns just one K group.
+        permutation = [2 * i + j for i in range(4) for j in (0, 1, 8, 9, 16, 17, 24, 25)]
+    else:
+        permutation = [i + 8 * j for i in range(8) for j in range(8)]
+    return packed, scales.reshape(-1, len(permutation))[:, permutation].reshape(-1, n).contiguous()
 
 
 @torch.library.custom_op("vllm_re::gptq_marlin", mutates_args=("workspace", "out"))

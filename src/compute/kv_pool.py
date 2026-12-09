@@ -25,6 +25,7 @@ class KVPool:
         device: torch.device,
         dtype: torch.dtype,
         cache_dtype: str = "auto",
+        max_num_seqs: int = 256,
     ) -> None:
         if num_blocks <= 0:
             raise ValueError(f"num_blocks must be > 0, got {num_blocks}")
@@ -34,8 +35,19 @@ class KVPool:
         self.device = device
         self.dtype = dtype
         self.cache_dtype = cache_dtype
+        self.max_num_seqs = max_num_seqs
         self.storage = None
         self.kv_cache = self._alloc_pool(hf_config, num_blocks, block_size, device, dtype)
+
+    @staticmethod
+    def decode_workspace_bytes(hf_config: PretrainedConfig, max_num_seqs: int) -> int:
+        from ..cache.storage import decode_workspace_elements
+
+        tp_size = get_tp_group().size
+        query_heads = hf_config.num_attention_heads // tp_size
+        _, kv_heads, head_dim = get_kv_dims(hf_config)
+        elements = decode_workspace_elements(max_num_seqs, query_heads, kv_heads, head_dim)
+        return elements * 4  # The split-attention scratch uses FP32.
 
     def _alloc_pool(
         self,
@@ -50,7 +62,17 @@ class KVPool:
         if self.cache_dtype == "fp8":
             from ..cache.storage import FP8KVStorage
 
-            self.storage = FP8KVStorage(layers, num_blocks, block_size, nkv, hd, device)
+            query_heads = hf.num_attention_heads // get_tp_group().size
+            self.storage = FP8KVStorage(
+                layers,
+                num_blocks,
+                block_size,
+                nkv,
+                hd,
+                device,
+                query_heads=query_heads,
+                max_num_seqs=self.max_num_seqs,
+            )
             kv = self.storage.pool
         else:
             kv = torch.empty(2, layers, num_blocks, block_size, nkv, hd, dtype=dtype, device=device)

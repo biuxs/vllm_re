@@ -4,8 +4,8 @@ import torch
 from torch import nn
 
 from ..compute.layers.attention import AttnMetadata, get_attention_metadata
-from .kernels import decode_splits, paged_attention, quantize_store
-from .storage import FP8KVStorage
+from .kernels import paged_attention, quantize_store
+from .storage import FP8KVStorage, decode_splits
 
 
 @dataclass
@@ -38,10 +38,12 @@ def fp8_kv_attention(
     k, v = key.view(-1, kv_heads, dim), value.view(-1, kv_heads, dim)
     kc, vc = pool.reshape(2, blocks * block_size, kv_heads, dim).unbind(0)
     ks, vs = scales.reshape(2, blocks * block_size, kv_heads).unbind(0)
+    splits = 1 if prefill else decode_splits(tables.shape[0], kv_heads)
+    if not prefill and workspace.numel() < tables.shape[0] * heads * splits * (dim + 2):
+        raise ValueError("FP8 KV decode workspace is smaller than the requested batch needs")
     dtype = str(q.dtype).removeprefix("torch.")
     quantize_store(kv_heads, dim, k.stride(0), v.stride(0), dtype)(k, v, slots, kc, vc, ks, vs)
     output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    splits = 1 if prefill else decode_splits(tables.shape[0], kv_heads)
     paged_attention(heads, kv_heads, dim, block_size, q.stride(0), dtype, prefill, splits)(
         q, kc, vc, ks, vs, tables, lengths, offsets, slots, output, workspace, max_query
     )
@@ -74,14 +76,7 @@ class FP8KVAttention(nn.Module):
 
     def forward(self, query, key, value, attn):
         storage = get_attention_metadata().storage
-        workspace = storage.prefill_workspace
-        if not attn.is_prefill:
-            workspace = storage.decode_workspace(
-                query.shape[0],
-                query.shape[1],
-                decode_splits(query.shape[0], key.shape[1]),
-                query.shape[2],
-            )
+        workspace = storage.prefill_workspace if attn.is_prefill else storage.decode_workspace
         return fp8_kv_attention(
             query,
             key,
