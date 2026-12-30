@@ -12,7 +12,7 @@ class NVFP4Linear(nn.Module):
     def __init__(self, weight, bias=None, *, scales=None, multiplier=None):
         super().__init__()
         if not weight.is_cuda or torch.cuda.get_device_capability(weight.device) != (12, 0):
-            raise ValueError("V6 NVFP4 W4A16 targets SM120")
+            raise ValueError("NVFP4 W4A16 targets SM120")
         packed_input = scales is not None
         width = weight.shape[1] * (2 if packed_input else 1) if weight.ndim == 2 else 0
         if weight.ndim != 2 or weight.shape[0] % 64 or width % 64:

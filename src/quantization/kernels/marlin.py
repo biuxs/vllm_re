@@ -11,7 +11,7 @@ BACKEND_VERSION = "0.32.0"
 def load_backend():
     package = distribution("vllm")
     if package.version != BACKEND_VERSION:
-        raise RuntimeError(f"V6 Marlin adapter requires vllm=={BACKEND_VERSION}")
+        raise RuntimeError(f"Marlin adapter requires vllm=={BACKEND_VERSION}")
     root = package.locate_file("vllm")
     extension = next(root.glob("_C_stable_libtorch*.so"), None)
     if extension is None:

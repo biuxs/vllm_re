@@ -1,4 +1,4 @@
-"""Request and memory adapters for V6 and official vLLM."""
+"""Request and memory adapters for vllm_re and vLLM."""
 
 import os
 import sys

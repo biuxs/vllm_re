@@ -1,4 +1,4 @@
-"""Profile steady prefill and decode using the actual V6 execution path."""
+"""Profile prefill and decode on vllm_re or vLLM."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from bench.quantization.backends import Local, Official
 from bench.quantization.common import (
     OUT,
+    add_engine_argument,
     benchmark_hash,
     checkpoint_identity,
     environment,
@@ -74,7 +75,7 @@ def stop_worker_profile(worker, trace):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("v6", "vllm"), default="v6")
+    add_engine_argument(parser)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--scheme", choices=("none", "fp8", "nvfp4", "gptq"))
     parser.add_argument("--fp8-backend", choices=("auto", "reference"), default="auto")
@@ -114,7 +115,7 @@ def main():
     torch.manual_seed(17)
     inductor_config.compile_threads = 2
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    adapter = Local(args) if args.engine == "v6" else Official(args)
+    adapter = Local(args) if args.engine == "local" else Official(args)
     result = {
         "config": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         "source_sha256": source_hash(),
@@ -135,7 +136,7 @@ def main():
                 first_tokens(adapter)
             adapter.reset_peak()
             trace = str(args.out.with_suffix(f".{phase}.trace.json")) if args.trace else None
-            if args.engine == "v6":
+            if args.engine == "local":
                 profile = torch.profiler.profile(
                     activities=[
                         torch.profiler.ProfilerActivity.CPU,
@@ -153,9 +154,9 @@ def main():
                     finish(adapter)
                 torch.cuda.synchronize()
             finally:
-                if args.engine == "v6":
+                if args.engine == "local":
                     profile.__exit__(None, None, None)
-            if args.engine == "v6":
+            if args.engine == "local":
                 result["phases"][phase] = summarize(profile)
                 if trace:
                     profile.export_chrome_trace(trace)

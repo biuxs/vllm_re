@@ -1,4 +1,4 @@
-"""V6 benchmarks, task evaluation and profiling."""
+"""Benchmark and evaluate quantized Qwen3 models."""
 
 import argparse
 import importlib

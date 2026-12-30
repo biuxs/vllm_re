@@ -1,4 +1,4 @@
-"""Shared inputs, timing and provenance for the V6 benchmarks."""
+"""Workloads and environment metadata for quantization benchmarks."""
 
 import hashlib
 import importlib.metadata
@@ -18,6 +18,16 @@ CASES = {
     "mixed8": (8, 128, 128),
     "prompt2048": (1, 2048, 16),
 }
+
+
+def add_engine_argument(parser):
+    parser.add_argument(
+        "--engine",
+        type=lambda name: "local" if name == "v6" else name,
+        choices=("local", "vllm"),
+        default="local",
+        help="Run vllm_re (local) or the official vLLM engine",
+    )
 
 
 def ids(length, row):

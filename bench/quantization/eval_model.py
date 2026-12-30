@@ -9,7 +9,7 @@ from src import Engine, EngineConfig, SamplingParams
 from src.compute.layers.attention import AttnInputs, attention_context
 
 
-class V6LM(TemplateLM):
+class LocalLM(TemplateLM):
     def __init__(self, args):
         super().__init__()
         self.engine = Engine(

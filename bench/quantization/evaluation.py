@@ -1,4 +1,4 @@
-"""Run standard lm-evaluation-harness tasks through V6 or official vLLM."""
+"""Run standard lm-evaluation-harness tasks through vllm_re or vLLM."""
 
 import argparse
 import json
@@ -11,7 +11,13 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from bench.quantization.common import OUT, benchmark_hash, checkpoint_identity, source_hash
+from bench.quantization.common import (
+    OUT,
+    add_engine_argument,
+    benchmark_hash,
+    checkpoint_identity,
+    source_hash,
+)
 from bench.quantization.backends import official_quantization
 
 
@@ -21,7 +27,7 @@ def pending_code_score(doc, results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("v6", "vllm"), default="v6")
+    add_engine_argument(parser)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--scheme", choices=("none", "fp8", "nvfp4", "gptq"))
     parser.add_argument("--fp8-backend", choices=("auto", "reference"), default="auto")
@@ -37,7 +43,7 @@ def main():
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--pages", type=int, default=128)
     parser.add_argument("--plain", action="store_true")
-    parser.add_argument("--compile", action="store_true", help="Use the V6 compiled prefill path")
+    parser.add_argument("--compile", action="store_true", help="Compile prefill on the local engine")
     parser.add_argument("--allow-code", action="store_true")
     parser.add_argument("--lengths", nargs="+", type=int, default=[4096])
     parser.add_argument("--out", type=Path, default=OUT / "eval.json")
@@ -67,10 +73,10 @@ def main():
             tasks.append(config)
         else:
             tasks.append(name)
-    if args.engine == "v6":
-        from bench.quantization.eval_model import V6LM
+    if args.engine == "local":
+        from bench.quantization.eval_model import LocalLM
 
-        model = V6LM(args)
+        model = LocalLM(args)
     else:
         os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
         from lm_eval.models.vllm_causallms import VLLM
@@ -149,7 +155,7 @@ def main():
             result = json.loads(args.out.read_text())
         print(json.dumps(result["results"], indent=2))
     finally:
-        if args.engine == "v6":
+        if args.engine == "local":
             model.engine.destroy()
 
 

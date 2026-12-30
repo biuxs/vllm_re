@@ -126,7 +126,7 @@ def _run_driver(config: EngineConfig, worker: Worker, args: argparse.Namespace) 
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="vllm-v4 torchrun 多机多卡入口")
+    p = argparse.ArgumentParser(description="Run distributed Qwen3 inference with torchrun")
     p.add_argument("--config", default=None)
     p.add_argument("--model", default=None)
     add_quantization_args(p)

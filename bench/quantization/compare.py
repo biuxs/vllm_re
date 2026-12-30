@@ -1,4 +1,4 @@
-"""Compare quantization on V6 and vLLM with fixed requests and resource budgets."""
+"""Compare quantization on vllm_re and vLLM with fixed requests and resource budgets."""
 
 import argparse
 import hashlib
@@ -16,6 +16,7 @@ from bench.quantization.backends import Local, Official
 from bench.quantization.common import (
     CASES,
     OUT,
+    add_engine_argument,
     benchmark_hash,
     checkpoint_identity,
     environment,
@@ -87,7 +88,7 @@ def trial(adapter, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("v6", "vllm"), default="v6")
+    add_engine_argument(parser)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--scheme", choices=("none", "fp8", "nvfp4", "gptq"))
     parser.add_argument("--fp8-backend", choices=("auto", "reference"), default="auto")
@@ -123,7 +124,7 @@ def main():
     torch.manual_seed(17)
     inductor_config.compile_threads = 2
     started = time.perf_counter()
-    adapter = (Local if args.engine == "v6" else Official)(args)
+    adapter = (Local if args.engine == "local" else Official)(args)
     report = {
         "engine": args.engine,
         "model": str(args.model),

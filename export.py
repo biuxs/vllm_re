@@ -8,7 +8,7 @@ from src.model_hub import resolve_model_path
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export a V6 quantized checkpoint")
+    parser = argparse.ArgumentParser(description="Export a quantized Qwen3 checkpoint")
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--quantization", choices=("fp8", "nvfp4", "gptq"), default="fp8")

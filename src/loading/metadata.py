@@ -11,7 +11,7 @@ def read_manifest(directory):
         return None
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest.get("format") != FORMAT or manifest.get("version") not in (1, 2, 3):
-        raise ValueError("Unsupported native v6 checkpoint format/version")
+        raise ValueError("Unsupported vllm_re checkpoint format/version")
     if manifest.get("scheme") not in ("fp8", "nvfp4", "gptq"):
         raise ValueError("Unsupported native checkpoint quantization")
     if manifest["version"] >= 2 and manifest.get("activation_dtype") != "bfloat16":

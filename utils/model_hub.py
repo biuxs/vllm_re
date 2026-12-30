@@ -1,4 +1,4 @@
-"""vllm-v0 … vllm-v5 统一的模型路径与下载注册表。"""
+"""Qwen3 本地路径解析和模型下载。"""
 
 from __future__ import annotations
 

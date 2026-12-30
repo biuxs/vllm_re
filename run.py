@@ -196,7 +196,7 @@ def run_batch(cfg: dict) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="vllm-v4 FlashAttention + CUDA Graph + Continuous Batching"
+        description="Run Qwen3 inference with vllm_re"
     )
     p.add_argument("--config", default=None, help="YAML 配置文件路径")
     p.add_argument("--model", default=None)
