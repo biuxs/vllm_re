@@ -15,15 +15,11 @@ from .client import InprocClient, make_client
 
 
 class Engine:
-    def __init__(self,config:EngineConfig,executor=None) -> None:
+    def __init__(self, config: EngineConfig, executor=None) -> None:
         self.config = config
         self.device = torch.device(config.device)
         self.dtype = self._resolve_dtype()
-         # 禁用 BF16 matmul 的低精度 reduction，保证矩阵乘累加精度。
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False        
-        # 1 加载模型分词器 即 tokenizer.json tokenizer_config_json
-        # 2 分词器负责将prompt转成token_id给模型，模型输出token_id转回文本
-        # 3 trust_remote_code 允许加载模型自定义配置代码
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
         self.tokenizer = self._load_tokenizer()
         self.eos_token_id = int(self.tokenizer.eos_token_id)
         self.context_len = config.context_len
@@ -37,21 +33,19 @@ class Engine:
             executor=executor,
         )
 
-        self._seqs:dict[int,Sequence] = {}
+        self._seqs: dict[int, Sequence] = {}
 
     def _load_tokenizer(self):
         """加载 tokenizer，并确保 pad_token 可用。"""
-        tokenizer = AutoTokenizer.from_pretrained(
-            self.config.model, trust_remote_code=True
-        )
+        tokenizer = AutoTokenizer.from_pretrained(self.config.model, trust_remote_code=True)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         return tokenizer
 
     def _resolve_dtype(self) -> torch.dtype:
         if self.config.dtype != "auto":
-            return getattr(torch,self.config.dtype)
-        dt = getattr(self.config.hf_config,"torch_dtype",None)
+            return getattr(torch, self.config.dtype)
+        dt = getattr(self.config.hf_config, "torch_dtype", None)
         return dt if isinstance(dt, torch.dtype) else torch.float16
 
     def add_request(
@@ -59,27 +53,12 @@ class Engine:
         prompt: str | list[int],
         sampling_params: SamplingParams | None = None,
     ) -> Sequence:
-        """添加一条生成请求。
-
-        Args:
-            prompt: 文本 prompt 或 token id 列表。
-            sampling_params: 采样参数；为 None 时使用默认采样参数。
-
-        Returns:
-            已加入调度器的 Sequence 对象。
-
-        Raises:
-            ValueError: prompt 为空。
-        """
+        """超长输入保留末尾，生成长度受剩余上下文限制。"""
         sp = sampling_params or SamplingParams()
-        # 将输入统一转换为 token id 列表。
-        token_ids = (
-            list(prompt) if isinstance(prompt, list) else self.tokenizer.encode(prompt)
-        )
+        token_ids = list(prompt) if isinstance(prompt, list) else self.tokenizer.encode(prompt)
         if not token_ids:
             raise ValueError("empty prompt")
 
-        # prompt 超长时保留末尾 token，以尽量保留最近上下文。
         if len(token_ids) > self.context_len:
             warnings.warn(
                 f"prompt length {len(token_ids)} > context_len={self.context_len}; "
@@ -88,7 +67,6 @@ class Engine:
             )
             token_ids = token_ids[-self.context_len :]
 
-        # 限制 max_tokens，确保 prompt + completion 不超过 context_len。
         max_ok = max(0, self.context_len - len(token_ids))
         if sp.max_tokens > max_ok:
             warnings.warn(
@@ -99,18 +77,18 @@ class Engine:
             sp = replace(sp, max_tokens=max_ok)
 
         seq = Sequence.from_prompt(token_ids, block_size=self.block_size, sampling=sp)
-        self._seqs[seq.seq_id] = seq # 登记调用者持有的 Sequence，DP 的增量按这个编号写回
+        self._seqs[seq.seq_id] = seq
         try:
-            self._client.add_request(seq)  # DP=1 直调 Core，DP>1 发送给一个副本
+            self._client.add_request(seq)
         except BaseException:
             self._seqs.pop(seq.seq_id, None)
             raise
         return seq
 
-    
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
         outputs, metric = self._client.step()
 
+        # 同进程时 Scheduler 直接更新原对象，DP 副本只传回增量。
         if not isinstance(self._client, InprocClient):
             for out in outputs:
                 seq = self._seqs.get(out.seq_id)
@@ -129,45 +107,40 @@ class Engine:
                     finished.append((out.seq_id, seq.token_ids[seq.num_prompt_tokens :]))
         return finished, metric
 
-    
     def generate_batch(
         self,
         prompts: list[str | list[int]],
         sampling_params: SamplingParams | list[SamplingParams] | None = None,
     ) -> list[str]:
-        """ 多请求对外API """
-        # 处理采样参数，每条prompt对应一套采样配置
+        """按输入顺序返回结果，与请求完成顺序无关。"""
         if sampling_params is None:
-            # 采用默认参数
             sps = [SamplingParams() for _ in prompts]
         elif isinstance(sampling_params, (list, tuple)):
-            # 多prompt，采样配置数量必须和prompt数量对齐
             sps = list(sampling_params)
             if len(sps) != len(prompts):
                 raise ValueError("sampling_params length must match prompts")
         else:
-            # 单prompt
             sps = [sampling_params for _ in prompts]
         seqs = [self.add_request(p, sp) for p, sp in zip(prompts, sps)]
         finished_text: dict[int, str] = {}
         while self.has_unfinished():
             outputs, _ = self.step()
-            for seq_id,completion_ids in outputs:
+            for seq_id, completion_ids in outputs:
                 finished_text[seq_id] = self.tokenizer.decode(
                     completion_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
                 )
-        return [finished_text[seq.seq_id] for seq in seqs]       
+        return [finished_text[seq.seq_id] for seq in seqs]
 
     def generate(
         self,
         prompt: str | list[int],
-        max_new_tokens:int = 128,
+        max_new_tokens: int = 128,
         temperature: float = 0.0,
         top_p: float | None = None,
-        top_k:int | None =None,
-        min_p:float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
     ) -> Iterator[str]:
-        """ 单请求对外API """
+        """逐段返回已解码的文本。"""
         sp = SamplingParams(
             temperature=temperature,
             top_p=top_p,
@@ -176,19 +149,19 @@ class Engine:
             max_tokens=max_new_tokens,
         )
         seq = self.add_request(prompt, sp)
-        emitted = 0 # 输出 token 计数器
+        emitted = 0
         decoded_chars = 0
         decoder = DecodeStream(skip_special_tokens=True)
         while not seq.is_finished:
-            self.step() # 模型调度 + GPU 推理 + postprocess
+            self.step()
             while emitted < seq.num_completion_tokens:
-                #token 生成了，但还没输出
                 tid = seq.token_ids[seq.num_prompt_tokens + emitted]
                 emitted += 1
                 text = decoder.step(self.tokenizer.backend_tokenizer, tid)
                 if text:
                     decoded_chars += len(text)
                     yield text
+        # 流式解码可能暂存不完整的字符，结束时补齐剩余文本。
         text = self.tokenizer.decode(
             seq.token_ids[seq.num_prompt_tokens :],
             skip_special_tokens=True,
@@ -196,7 +169,7 @@ class Engine:
         )
         if tail := text[decoded_chars:]:
             yield tail
-    
+
     def destroy(self) -> None:
         self._client.destroy()
         self._seqs.clear()

@@ -4,16 +4,16 @@ from typing import Callable
 
 
 @dataclass
-class Block: # 保存单张物理页的 CPU 侧共享和命中元数据
+class Block:
     ref_count: int = 0
     hash: int = -1
-    token_ids: list[int] = field(default_factory=list) # 每个页独立记录 token IDs，用于校验哈希碰撞
+    token_ids: list[int] = field(default_factory=list)
 
-    def update(self, h: int, token_ids: list[int]) -> None: # 登记一个已写满物理页所对应的哈希与输入 token
+    def update(self, h: int, token_ids: list[int]) -> None:
         self.hash = h
         self.token_ids = list(token_ids)
 
-    def clear_meta(self) -> None: 
+    def clear_meta(self) -> None:
         self.hash = -1
         self.token_ids = []
 
@@ -21,7 +21,10 @@ class Block: # 保存单张物理页的 CPU 侧共享和命中元数据
         self.ref_count = 1
         self.clear_meta()
 
-class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三种状态之间转换
+
+class BlockManager:
+    """引用归零后，完整前缀页留在 cached_ids，其他页直接回到 free_ids。"""
+
     def __init__(self, num_blocks: int, block_size: int) -> None:
         if num_blocks <= 0:
             raise ValueError(f"num_blocks must be positive, got {num_blocks}")
@@ -36,20 +39,20 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         self.cached_ids: OrderedDict[int, None] = OrderedDict()
         self.on_evict: Callable[[int], None] | None = None
 
-
     @property
-    def num_free(self) -> int:  # 目前的空闲页数
+    def num_free(self) -> int:
         return len(self.free_ids)
 
     @property
-    def num_cached(self) -> int: # 仍可命中的缓存页数
+    def num_cached(self) -> int:
         return len(self.cached_ids)
 
     @property
-    def available_slots(self) -> int:  # 提供空闲加可淘汰页的容量，用于分配前检查
+    def available_slots(self) -> int:
+        # 分配时先用空闲页，再按缓存顺序淘汰没有活跃引用的页。
         return len(self.free_ids) + len(self.cached_ids)
 
-    def allocate_fresh(self) -> int:  # 取一张可写的物理页并将它标记为 used
+    def allocate_fresh(self) -> int:
         if not self.free_ids:
             self._ensure_free_page()
         bid = self.free_ids.popleft()
@@ -58,7 +61,7 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         self.used_ids.add(bid)
         return bid
 
-    def _ensure_free_page(self) -> None:  # 空闲页耗尽时尝试回收最早缓存的物理页
+    def _ensure_free_page(self) -> None:
         if self.free_ids:
             return
 
@@ -78,7 +81,7 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         self.blocks[bid].clear_meta()
         self.free_ids.append(bid)
 
-    def reclaim_cached(self, bid: int) -> None: # 将一张缓存命中页重新标记为活跃使用
+    def reclaim_cached(self, bid: int) -> None:
         self.cached_ids.pop(bid, None)
         try:
             self.free_ids.remove(bid)
@@ -87,7 +90,7 @@ class BlockManager:  # 管理物理页在空闲、使用中、可回收缓存三
         self.used_ids.add(bid)
         self.blocks[bid].ref_count = 1
 
-    def acquire_hit(self, bid: int) -> None: # 获得一次对已有前缀物理页的引用
+    def acquire_hit(self, bid: int) -> None:
         if bid in self.used_ids:
             self.blocks[bid].ref_count += 1
         elif bid in self.cached_ids:

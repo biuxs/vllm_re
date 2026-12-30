@@ -1,4 +1,4 @@
-name: Quantization CPU regression
+name: CPU regression
 
 on:
   push:
@@ -16,5 +16,5 @@ jobs:
         run: |
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install pytest msgspec safetensors transformers==5.19.0 numpy pyyaml tqdm
-      - name: Run checkpoint, workspace and configuration regressions
-        run: python -m pytest -q -m 'not cuda and not multi_gpu' tests/quantization bench/test_attention_ablation.py
+      - name: Test scheduling, quantization and attention
+        run: python -m pytest -q -m 'not cuda and not multi_gpu' tests bench/test_attention_ablation.py

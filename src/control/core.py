@@ -9,12 +9,13 @@ from ..data import EngineCoreOutput, KVManager, ScheduledBatch, Sequence
 from .executor import create_executor
 from .scheduler import Scheduler
 
+
 class EngineCore:
     _MAX_IDLE_STEPS = 1024
 
     def __init__(
         self,
-        config:EngineConfig,
+        config: EngineConfig,
         *,
         eos_token_id: int,
         device: torch.device,
@@ -24,7 +25,7 @@ class EngineCore:
         self.config = config
         self.eos_token_id = eos_token_id
 
-        self.executor = executor or create_executor(config,device,dtype)
+        self.executor = executor or create_executor(config, device, dtype)
 
         self._idle_steps = 0
         self._init_kv()
@@ -44,9 +45,8 @@ class EngineCore:
         )
 
     def _init_kv(self) -> None:
-        #扩展到TP多卡场景，由多个worker分别初始化各自的KV Cache分片
+        # Worker 持有各自的 KV 张量，调度器只管理逻辑页和物理页的映射。
         self.kv: KVManager = self.executor.init_kv()
-        #必须先初始化kv再构建Scheduler，因为Scheduler需要引用KVManager进行Block分配和调度决策
         self.scheduler = self._build_scheduler()
         self.last_num_cached_tokens = 0
 
@@ -56,13 +56,13 @@ class EngineCore:
     def has_unfinished(self) -> bool:
         return not self.scheduler.is_finished()
 
-    def step(self) -> tuple[list[EngineCoreOutput],int]: # 执行或收集一轮推理并返回增量
+    def step(self) -> tuple[list[EngineCoreOutput], int]:
         if self.async_decode is not None:
             return self.async_decode.step()
         return self._step_sync()
 
-    def _step_sync(self) -> tuple[list[EngineCoreOutput],int]:   # 从调度器取批次并同步消费这一轮
-        sched:ScheduledBatch = self.scheduler.schedule()
+    def _step_sync(self) -> tuple[list[EngineCoreOutput], int]:
+        sched: ScheduledBatch = self.scheduler.schedule()
 
         if sched.is_empty():
             if not self.scheduler.is_finished():
@@ -74,14 +74,12 @@ class EngineCore:
                         f"(free_blocks={self.kv.num_free})."
                     )
             return [], 0
-        
+
         self._idle_steps = 0
-        n_p,n_d = self.executor.run(sched)# 提交批次并返回 prefill 和 decode 各自有几行采样结果
+        n_p, n_d = self.executor.run(sched)
         self.last_num_cached_tokens = self.kv.last_num_cached_tokens
 
-        prefill_toks = sum(
-            s.num_scheduled_tokens for s in sched.prefills
-        )
+        prefill_toks = sum(s.num_scheduled_tokens for s in sched.prefills)
         metric = prefill_toks + len(sched.decodes)
         p_ids, d_ids = self.executor.read_samples(n_p, n_d)
         outputs = self.scheduler.update(sched, p_ids, d_ids)
