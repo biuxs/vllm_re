@@ -1,6 +1,14 @@
 # vllm_re
 
-以 Qwen3 为基准，从零实现自回归推理。项目从逐 token 生成逐步加入分页 KV、连续批处理、单卡执行优化和多卡并行。最新版本 v5 在 v4 的运行时上加入权重量化和 FP8 KV Cache。
+vllm_re 是一个用 Qwen3 跑实验的推理引擎。最早的 [v0](docs/v0.md) 一次只生成一条回复。现在可以把长 Prompt 拆开，和正在生成的请求放到同一个 batch 里跑。
+
+[调度器](src/control/scheduler.py)负责分配每轮的 token 预算，[KVManager](src/data/kv.py) 管理页表和前缀复用，[Worker](src/compute/worker.py) 执行模型。分页 Attention 用 FlashAttention，部分融合算子用 FlashInfer，GPTQ 推理调用 vLLM 的 Marlin 扩展。
+
+## 几个实验
+
+- [长请求到来时，谁等得更久？](docs/v2.md#chunked-prefill-的延迟权衡) 把 448 个输入 token 分块后，已有请求的最大输出间隔从 183 ms 降到 122 ms，新请求却等了 867 ms 才拿到首个 token。
+- [Decode 提速主要靠什么？](docs/v3.md#v3-纯-decode-模式拆解) RTX 3090 上单请求每步从 16.60 ms 降到 2.31 ms，主要收益来自 CUDA Graph。再开启 ZOS 后是 2.26 ms。
+- [FP8 KV 能省多少显存？](docs/v5.md#同条件-fp8-kv-性能) RTX 5090 上 KV 和 scale 少占 1085 MiB。8 路并发时，短输入吞吐提高了 7.6%，长输入反而下降了 10.5%。这组实验也换了 Attention 后端。
 
 ## 版本文档
 
@@ -33,6 +41,10 @@ python run.py --model Qwen3-0.6B --batch
 激活脚本默认查找 `.install/build-deps/nvidia/cu13` 下的 CUDA 工具链，并使用 GCC/G++ 13。通过 `VLLM_RE_CUDA_HOME` 可指定已有的工具链。
 
 `run.py` 默认从 [config.yaml](config.yaml) 读取设置。模型可用注册名或本地 checkpoint 路径。单卡性能模式见 [v3](docs/v3.md#执行路径)，多卡启动见 [v4](docs/v4.md#运行示例)，量化启动和导出见 [v5](docs/v5.md#运行与导出)。
+
+## 不用 GPU 跑调度测试
+
+安装 `pytest`、`msgspec` 和 `numpy` 后，在仓库根目录运行 `python -m pytest -q tests/test_scheduler.py`。用例覆盖混合批次的 token 分配，以及[采样结果刚好填满一页时的前缀复用](docs/v1.md#最后一个-token-能不能复用)。
 
 ## 代码入口
 
