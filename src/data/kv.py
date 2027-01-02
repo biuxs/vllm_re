@@ -1,7 +1,8 @@
 import weakref
 
 from .block_manager import BlockManager
-from .prefix import PrefixBackend, make_prefix_index
+from .prefix import KVCacheEvent, KVEventRecorder, PrefixBackend, make_prefix_index
+from .prefix.hash_index import HashPrefixIndex
 from .sequence import Sequence
 
 
@@ -31,6 +32,19 @@ class KVManager:
 
         self.blocks.on_evict = invalidate
         self.last_num_cached_tokens = 0
+        # 累计命中统计：每次首次分配时计入请求长度和复用的前缀 token 数。
+        self.num_query_tokens = 0
+        self.num_hit_tokens = 0
+
+    def enable_events(self) -> None:
+        """让前缀索引记录增量事件；只有被定期 drain 的 DP 副本才应开启。"""
+        if isinstance(self.index, HashPrefixIndex) and self.index.recorder is None:
+            self.index.recorder = KVEventRecorder()
+
+    def drain_events(self) -> list[KVCacheEvent]:
+        if isinstance(self.index, HashPrefixIndex) and self.index.recorder is not None:
+            return self.index.recorder.drain()
+        return []
 
     @property
     def num_free(self) -> int:
@@ -56,6 +70,10 @@ class KVManager:
         seq.num_cached_tokens = cached
         self.reserve([seq], [end])
         self.last_num_cached_tokens = len(hit) * self.block_size
+        # 抢占后重新分配的序列已有生成 token，不重复计入原始 prompt。
+        if seq.num_completion_tokens == 0:
+            self.num_query_tokens += len(seq)
+            self.num_hit_tokens += cached
         return True
 
     def reserve(self, seqs: list[Sequence], ends: list[int]) -> bool:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from math import isfinite
 
 from transformers import AutoConfig, PretrainedConfig
 
@@ -65,6 +66,9 @@ class EngineConfig:
     quantization: str | None = None
     kv_cache_dtype: str = "auto"
     fp8_backend: str = "auto"
+    dp_routing: str = "prefix"  # prefix / round_robin
+    dp_routing_load_weight: float = 0.5  # 排队 prefill 相对重算 prefill 的权重
+    dp_routing_max_imbalance: int = 16  # 在途请求数相对最空闲副本的差值上限
     hf_config: PretrainedConfig = field(init=False)
 
     def __post_init__(self) -> None:
@@ -90,6 +94,12 @@ class EngineConfig:
             raise ValueError(
                 f"prefix_backend must be none|hash, got {self.prefix_backend!r}"
             )
+        if self.dp_routing not in ("prefix", "round_robin"):
+            raise ValueError(f"dp_routing must be prefix|round_robin, got {self.dp_routing!r}")
+        if not isfinite(self.dp_routing_load_weight) or self.dp_routing_load_weight < 0:
+            raise ValueError("dp_routing_load_weight must be finite and >= 0")
+        if self.dp_routing_max_imbalance < 0:
+            raise ValueError("dp_routing_max_imbalance must be >= 0")
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
         validate_tensor_parallel_heads(
             self.hf_config.num_attention_heads,

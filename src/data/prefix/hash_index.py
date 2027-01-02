@@ -1,3 +1,4 @@
+from .events import KVEventKind, KVEventRecorder
 from .hash_util import compute_block_hash
 
 from ..block_manager import BlockManager
@@ -7,6 +8,8 @@ from ..sequence import Sequence
 class HashPrefixIndex:
     def __init__(self) -> None:
         self.hash_to_block_id: dict[int, int] = {}
+        # DP 副本开启后记录键集合变化，单进程引擎保持 None，不产生额外开销。
+        self.recorder: KVEventRecorder | None = None
 
     def match(self, seq: Sequence, pool: BlockManager) -> list[int]:
         h = -1
@@ -43,8 +46,12 @@ class HashPrefixIndex:
             old = self.hash_to_block_id.get(h, -1)
             if old < 0 or old == bid or pool.blocks[old].token_ids == toks:
                 self.hash_to_block_id[h] = bid
+                if old < 0 and self.recorder is not None:
+                    self.recorder.record(KVEventKind.STORED, h)
 
     def invalidate(self, block_id: int, pool: BlockManager) -> None:
         block = pool.blocks[block_id]
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
+            if self.recorder is not None:
+                self.recorder.record(KVEventKind.REMOVED, block.hash)

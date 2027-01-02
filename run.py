@@ -51,6 +51,9 @@ DEFAULTS = {
     "tp_size": 1,
     "pp_size": 1,
     "dp_size": 1,
+    "dp_routing": "prefix",
+    "dp_routing_load_weight": 0.5,
+    "dp_routing_max_imbalance": 16,
     "pp_layer_counts": None,
     "device_ids": None,
     "nccl_port": 29500,
@@ -88,6 +91,9 @@ def _make_engine(cfg: dict) -> Engine:
             tp_size=cfg["tp_size"],
             pp_size=cfg["pp_size"],
             dp_size=cfg["dp_size"],
+            dp_routing=cfg["dp_routing"],
+            dp_routing_load_weight=cfg["dp_routing_load_weight"],
+            dp_routing_max_imbalance=cfg["dp_routing_max_imbalance"],
             pp_layer_counts=cfg["pp_layer_counts"],
             device_ids=cfg["device_ids"],
             nccl_port=cfg["nccl_port"],
@@ -162,6 +168,7 @@ def run_batch(cfg: dict) -> None:
         ]
         encoded = [engine.tokenizer.encode(p) for p in prompts]
         warmup_s = _warmup(engine, [len(ids) for ids in encoded])
+        baseline = engine.prefix_cache_stats() if engine.config.dp_size > 1 else None
 
         sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
         seqs = [engine.add_request(ids, sp) for ids in encoded]
@@ -190,6 +197,16 @@ def run_batch(cfg: dict) -> None:
             warmup_s=warmup_s,
         )
         print(f"Batch:  {len(prompts)} reqs, {n} completion tokens")
+        if baseline is not None:
+            s = engine.prefix_cache_stats()
+            routed = s["routed"] - baseline["routed"]
+            prefix_routed = s["prefix_routed"] - baseline["prefix_routed"]
+            hit = s["actual_hit_tokens"] - baseline["actual_hit_tokens"]
+            query = s["actual_query_tokens"] - baseline["actual_query_tokens"]
+            print(
+                f"Route:  {s['policy']}  prefix_routed={prefix_routed}/{routed}  "
+                f"hit={hit}/{query} tokens"
+            )
     finally:
         engine.destroy()
 
@@ -235,6 +252,24 @@ def main() -> None:
     p.add_argument("--pp", type=int, default=None, help="流水线并行度（跨机/多卡）")
     p.add_argument("--dp", type=int, default=None, help="数据并行副本数（多卡吞吐）")
     p.add_argument(
+        "--dp-routing",
+        choices=("prefix", "round_robin"),
+        default=None,
+        help="DP 请求路由：prefix=前缀缓存感知，round_robin=轮询",
+    )
+    p.add_argument(
+        "--dp-routing-load-weight",
+        type=float,
+        default=None,
+        help="前缀路由中副本排队 prefill 的权重（默认 0.5，越小越偏向缓存）",
+    )
+    p.add_argument(
+        "--dp-routing-max-imbalance",
+        type=int,
+        default=None,
+        help="副本在途请求最多比最空闲副本多出多少（默认 16）",
+    )
+    p.add_argument(
         "--pp-layer-counts",
         type=str,
         default=None,
@@ -272,6 +307,9 @@ def main() -> None:
             "kv_cache_dtype",
             "fp8_backend",
             "max_num_seqs",
+            "dp_routing",
+            "dp_routing_load_weight",
+            "dp_routing_max_imbalance",
         ),
     )
     if args.tp is not None:

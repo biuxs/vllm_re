@@ -1,5 +1,6 @@
 """Prefix index backends for v1 KV."""
 from typing import Literal
+from .events import KVCacheEvent, KVEventKind, KVEventRecorder
 from .hash_index import HashPrefixIndex
 from .noop import NoopPrefixIndex
 
@@ -10,4 +11,10 @@ def make_prefix_index(backend: PrefixBackend):
     return NoopPrefixIndex()
 
 
-__all__ = ["PrefixBackend", "make_prefix_index"]
+__all__ = [
+    "KVCacheEvent",
+    "KVEventKind",
+    "KVEventRecorder",
+    "PrefixBackend",
+    "make_prefix_index",
+]

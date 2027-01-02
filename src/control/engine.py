@@ -182,6 +182,10 @@ class Engine:
             )
         return self._client.engine_core.scheduler
 
+    def prefix_cache_stats(self) -> dict:
+        """累计前缀命中；DP 时还包含路由器的派发与预测命中统计。"""
+        return self._client.stats()
+
     @property
     def last_num_cached_tokens(self) -> int:
         if not isinstance(self._client, InprocClient):

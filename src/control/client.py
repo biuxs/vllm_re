@@ -8,6 +8,7 @@ from ..config import EngineConfig
 from ..data import EngineCoreOutput, Sequence
 from .core import EngineCore
 
+
 class EngineCoreClient(ABC):
     @abstractmethod
     def add_request(self, seq: Sequence) -> None: ...
@@ -21,8 +22,11 @@ class EngineCoreClient(ABC):
     @abstractmethod
     def destroy(self) -> None: ...
 
+    @abstractmethod
+    def stats(self) -> dict: ...
+
+
 class InprocClient(EngineCoreClient):
-    # 将 EngineCore 包装成统一的客
     def __init__(self, engine_core: EngineCore) -> None:
         self.engine_core = engine_core
 
@@ -37,6 +41,16 @@ class InprocClient(EngineCoreClient):
 
     def destroy(self) -> None:
         self.engine_core.destroy()
+
+    def stats(self) -> dict:
+        kv = self.engine_core.kv
+        query, hit = kv.num_query_tokens, kv.num_hit_tokens
+        return dict(
+            actual_query_tokens=query,
+            actual_hit_tokens=hit,
+            actual_hit_rate=hit / query if query else 0.0,
+        )
+
 
 def make_client(
     config: EngineConfig,

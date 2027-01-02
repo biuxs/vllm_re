@@ -11,8 +11,10 @@ import zmq
 
 from ..config import EngineConfig
 from ..data import EngineCoreOutput, Sequence
+from ..data.prefix import KVCacheEvent
 from .client import EngineCoreClient
 from .core import EngineCore
+from .router import PrefixAwareRouter
 
 
 class RequestWire(msgspec.Struct):
@@ -64,6 +66,11 @@ class CoreRequest(msgspec.Struct):
 class CoreOutput(msgspec.Struct):
     outputs: list[EngineCoreOutput]
     metric: int = 0
+    # 本步前缀索引的增量变化，路由器据此维护各副本的缓存视图。
+    kv_events: list[KVCacheEvent] = msgspec.field(default_factory=list)
+    # 副本累计值，客户端只保留最新一份。
+    num_query_tokens: int = 0
+    num_hit_tokens: int = 0
 
 
 def run_engine_core_proc(
@@ -78,6 +85,9 @@ def run_engine_core_proc(
 ) -> None:
     assert config.dp_size == 1, "replica config must flatten dp_size to 1"
     core = EngineCore(config, eos_token_id=eos_token_id, device=torch.device(device), dtype=dtype)
+    report_kv_events = config.dp_routing == "prefix" and config.prefix_backend == "hash"
+    if report_kv_events:
+        core.kv.enable_events()
     ctx = zmq.Context()
     in_sock = ctx.socket(zmq.PULL)
     in_sock.bind(in_addr)
@@ -108,7 +118,18 @@ def run_engine_core_proc(
 
             if core.has_unfinished():
                 outputs, metric = core.step()
-                out_sock.send(enc.encode(CoreOutput(outputs=outputs, metric=metric)))
+                kv = core.kv
+                out_sock.send(
+                    enc.encode(
+                        CoreOutput(
+                            outputs=outputs,
+                            metric=metric,
+                            kv_events=kv.drain_events() if report_kv_events else [],
+                            num_query_tokens=kv.num_query_tokens,
+                            num_hit_tokens=kv.num_hit_tokens,
+                        )
+                    )
+                )
             else:
                 time.sleep(0.0002)
     finally:
@@ -133,8 +154,17 @@ class MPClient(EngineCoreClient):
         self._out: list[zmq.Socket] = []
         self._poller = zmq.Poller()
         self._procs: list[mp.Process] = []
-        self._pending: set[int] = set()
-        self._next = 0
+        self._sock_rank: dict[zmq.Socket, int] = {}
+        self._router = PrefixAwareRouter(
+            self.dp_size,
+            config.block_size,
+            policy=config.dp_routing,
+            prefix_caching=config.prefix_backend == "hash",
+            load_weight=config.dp_routing_load_weight,
+            max_imbalance=config.dp_routing_max_imbalance,
+        )
+        # 各副本上报的累计 (请求 token, 命中 token)，用来对照路由器的预测。
+        self._replica_hits: list[tuple[int, int]] = [(0, 0)] * self.dp_size
 
         ctx = mp.get_context("spawn")
         self._tmp = tempfile.TemporaryDirectory(prefix="vllm_re_dp_")
@@ -171,11 +201,11 @@ class MPClient(EngineCoreClient):
                 out_sock.connect(out_addr)
                 self._in.append(in_sock)
                 self._out.append(out_sock)
+                self._sock_rank[out_sock] = r
                 self._poller.register(out_sock, zmq.POLLIN)
         except BaseException:
             self.destroy()
             raise
-
 
     def _replica_config(self, r: int) -> EngineConfig:
         per = self.config.tp_size * self.config.pp_size
@@ -197,14 +227,16 @@ class MPClient(EngineCoreClient):
 
     def add_request(self, seq: Sequence) -> None:
         self._check_workers()
-        r = self._next
         req = CoreRequest(op="add", req=RequestWire.from_sequence(seq))
-        self._in[r].send(self._enc.encode(req))
-        self._pending.add(seq.seq_id)
-        self._next = (self._next + 1) % self.dp_size
+        r = self._router.route(seq)
+        try:
+            self._in[r].send(self._enc.encode(req))
+        except BaseException:
+            self._router.forget(seq.seq_id)
+            raise
 
     def step(self) -> tuple[list[EngineCoreOutput], int]:
-        if not self._pending:
+        if not self.has_unfinished():
             return [], 0
         return self._drain(block=True)
 
@@ -214,7 +246,19 @@ class MPClient(EngineCoreClient):
                 raise RuntimeError(f"DP replica {rank} exited (exitcode={proc.exitcode})")
 
     def has_unfinished(self) -> bool:
-        return bool(self._pending)
+        return self._router.has_unfinished()
+
+    def stats(self) -> dict:
+        s = self._router.stats()
+        query = sum(q for q, _ in self._replica_hits)
+        hit = sum(h for _, h in self._replica_hits)
+        s["actual_query_tokens"] = query
+        s["actual_hit_tokens"] = hit
+        s["actual_hit_rate"] = hit / query if query else 0.0
+        for view, (q, h) in zip(s["replicas"], self._replica_hits):
+            view["actual_query_tokens"] = q
+            view["actual_hit_tokens"] = h
+        return s
 
     def _drain(self, *, block: bool) -> tuple[list[EngineCoreOutput], int]:
         outputs: list[EngineCoreOutput] = []
@@ -229,12 +273,14 @@ class MPClient(EngineCoreClient):
                     continue
                 break
             for sock in socks:
+                rank = self._sock_rank[sock]
                 msg = self._dec.decode(sock.recv())
+                # 先应用缓存事件，撤掉 prefill 登记时已发布的块就在 cached 里。
+                self._router.apply_events(rank, msg.kv_events)
+                self._replica_hits[rank] = (msg.num_query_tokens, msg.num_hit_tokens)
+                self._router.on_outputs(msg.outputs)
                 outputs.extend(msg.outputs)
                 metric += msg.metric
-                for o in msg.outputs:
-                    if o.is_finished:
-                        self._pending.discard(o.seq_id)
             first = False
         return outputs, metric
 
@@ -258,7 +304,8 @@ class MPClient(EngineCoreClient):
             s.close(0)
         self._ctx.term()
         self._procs.clear()
-        self._pending.clear()
+        self._router.clear()
+        self._sock_rank.clear()
         self._in.clear()
         self._out.clear()
         self._tmp.cleanup()

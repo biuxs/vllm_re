@@ -20,6 +20,7 @@ vllm_re 是一个用 Qwen3 跑实验的推理引擎。最早的 [v0](docs/v0.md)
 | [v3 · 单卡执行优化](docs/v3.md) | Paged FlashAttention、融合算子、Decode CUDA Graph、Prefill 编译和 ZOS |
 | [v4 · 多卡并行](docs/v4.md) | EngineCore、Executor、Worker，以及 TP / PP / DP 的通信与实测 |
 | [v5 · 量化](docs/v5.md) | FP8、NVFP4、GPTQ/Marlin、FP8 KV Cache 和 [RTX 5090 复测](docs/v5.md#fp8-修复与-rtx-5090-复测2026-12-09) |
+| [前缀感知路由](docs/prefix_routing.md) | DP 副本上报前缀缓存状态，路由器把请求派到已缓存其前缀的副本 |
 
 ## 快速开始
 
@@ -44,7 +45,7 @@ python run.py --model Qwen3-0.6B --batch
 
 ## 不用 GPU 跑调度测试
 
-安装 `pytest`、`msgspec` 和 `numpy` 后，在仓库根目录运行 `python -m pytest -q tests/test_scheduler.py`。用例覆盖混合批次的 token 分配，以及[采样结果刚好填满一页时的前缀复用](docs/v1.md#最后一个-token-能不能复用)。
+安装 `pytest`、`msgspec` 和 `numpy` 后，在仓库根目录运行 `python -m pytest -q tests/test_scheduler.py tests/test_prefix_routing.py`。用例覆盖混合批次的 token 分配、[采样结果刚好填满一页时的前缀复用](docs/v1.md#最后一个-token-能不能复用)，以及模拟双副本下的[前缀感知路由](docs/prefix_routing.md)。
 
 ## 代码入口
 

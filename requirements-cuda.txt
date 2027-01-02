@@ -8,6 +8,7 @@ triton==3.7.1
 numpy
 pyyaml
 msgspec
+pyzmq
 huggingface-hub
 tqdm
 pytest
