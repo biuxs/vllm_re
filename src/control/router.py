@@ -1,21 +1,4 @@
-"""DP 请求路由：把请求派发到最可能已缓存其前缀的副本。
-
-每个副本在路由器里有一份近似的缓存视图：
-
-* ``cached``：副本通过 KV 事件上报、``match`` 可以命中的块哈希；
-* ``inflight``：已派发但还没完成 prefill 的请求将要写入的块哈希（乐观登记）。
-  先后到达、共享前缀的请求因此在副本上报之前就会被派到一起；
-  prefill 结束时撤掉登记，此时副本已经通过事件报回了真正发布的块。
-
-选副本时比较 token 代价::
-
-    cost = 需要新算的 prefill token + load_weight × 副本排队中的 prefill token
-
-省下的 prefill 与要排队等待的 prefill 放在同一把尺子上。``load_weight < 1`` 偏向缓存
-（省总算力），``= 1`` 偏向首 token 延迟。Decode 批量执行、单 token 代价低，不计入排队量，
-改用在途请求数做限制：副本负载差达到 ``max_imbalance`` 后只向负载更低的副本派发，
-避免热门前缀把一个副本压垮。代价相同时依次比在途请求数、命中长度和轮询顺序。
-"""
+"""按可复用的前缀长度和排队的 prefill 量选择 DP 副本。"""
 
 from __future__ import annotations
 
@@ -32,7 +15,6 @@ ROUTING_POLICIES: tuple[str, ...] = ("round_robin", "prefix")
 
 
 def prompt_block_hashes(token_ids: list[int], block_size: int) -> list[int]:
-    """与 ``HashPrefixIndex`` 相同的满块链式哈希，跨进程结果一致。"""
     h = -1
     hashes: list[int] = []
     for i in range(len(token_ids) // block_size):
@@ -44,13 +26,14 @@ def prompt_block_hashes(token_ids: list[int], block_size: int) -> list[int]:
 @dataclass
 class ReplicaView:
     cached: set[int] = field(default_factory=set)
+    # 多个请求共用前缀时，最后一个完成 prefill 的请求才移除这条记录。
     inflight: dict[int, int] = field(default_factory=dict)
     pending_prefill_tokens: int = 0
     num_inflight: int = 0
     num_routed: int = 0
 
     def match_blocks(self, hashes: list[int]) -> int:
-        # 链式哈希：第 i 块命中意味着前 i 块内容都相同，遇到第一个缺失即可停止。
+        # 前面的页可能已被淘汰，只能复用从头连续命中的部分。
         n = 0
         for h in hashes:
             if h not in self.cached and h not in self.inflight:
@@ -90,7 +73,6 @@ class PrefixAwareRouter:
         self.num_replicas = num_replicas
         self.block_size = block_size
         self.policy = policy
-        # 副本关闭前缀缓存时没有缓存可追，只按负载均衡。
         self.track_prefix = policy == "prefix" and prefix_caching
         self.load_weight = load_weight
         self.max_imbalance = max_imbalance
@@ -106,7 +88,7 @@ class PrefixAwareRouter:
         )
 
     def route(self, seq: Sequence) -> int:
-        """选副本并登记请求；请求结束时须经 ``on_outputs`` 或 ``forget`` 释放。"""
+        """选好副本就计入负载。发送失败时由调用方执行 forget。"""
         if seq.seq_id in self._routed:
             raise ValueError(f"seq {seq.seq_id} is already routed")
         hashes: list[int] = []
@@ -125,14 +107,14 @@ class PrefixAwareRouter:
         best_key: tuple[float, int, int] | None = None
         best = (self._rr, 0)
         max_hit = 0
-        # 从轮询指针开始遍历，代价完全相同时退化为轮询。
+        # 多个副本得分相同时按轮询顺序选。
         for k in range(self.num_replicas):
             r = (self._rr + k) % self.num_replicas
             view = self.replicas[r]
             # 引擎至少重算最后一个 token 来得到 logits，命中上限是 n - 1。
             hit = min(view.match_blocks(hashes) * self.block_size, n - 1) if hashes else 0
             max_hit = max(max_hit, hit)
-            # 按派发后的差值检查。上限为 0 时只允许选择当前最空闲的副本。
+            # 上限为 0 时也要保留在途请求最少的副本。
             gap = view.num_inflight - min_inflight
             if self.max_imbalance is not None and gap > 0 and gap >= self.max_imbalance:
                 continue
@@ -162,7 +144,6 @@ class PrefixAwareRouter:
             self._stats["prefix_routed"] += 1
 
     def apply_events(self, replica: int, events: Iterable[KVCacheEvent]) -> None:
-        """按顺序应用副本上报的缓存变化，须先于同一消息里的完成输出处理。"""
         cached = self.replicas[replica].cached
         for ev in events:
             if ev.kind == KVEventKind.STORED:
@@ -189,7 +170,7 @@ class PrefixAwareRouter:
             self._finish_prefill(rec)
 
     def _finish_prefill(self, rec: _Routed) -> None:
-        # 首个采样结果到达后只信任副本上报的块，避免抢占时旧登记遮蔽淘汰事件。
+        # 如果等到 decode 结束再清理，被抢占后已淘汰的块仍会算作命中。
         view = self.replicas[rec.replica]
         view.pending_prefill_tokens -= rec.prefill_tokens
         rec.prefill_tokens = 0

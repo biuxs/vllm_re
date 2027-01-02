@@ -32,12 +32,11 @@ class KVManager:
 
         self.blocks.on_evict = invalidate
         self.last_num_cached_tokens = 0
-        # 累计命中统计：每次首次分配时计入请求长度和复用的前缀 token 数。
         self.num_query_tokens = 0
         self.num_hit_tokens = 0
 
     def enable_events(self) -> None:
-        """让前缀索引记录增量事件；只有被定期 drain 的 DP 副本才应开启。"""
+        """开启后，副本每步调用 drain_events 取走事件。"""
         if isinstance(self.index, HashPrefixIndex) and self.index.recorder is None:
             self.index.recorder = KVEventRecorder()
 
@@ -70,7 +69,7 @@ class KVManager:
         seq.num_cached_tokens = cached
         self.reserve([seq], [end])
         self.last_num_cached_tokens = len(hit) * self.block_size
-        # 抢占后重新分配的序列已有生成 token，不重复计入原始 prompt。
+        # 抢占后会再次分配 KV，同一个 prompt 只统计一次。
         if seq.num_completion_tokens == 0:
             self.num_query_tokens += len(seq)
             self.num_hit_tokens += cached

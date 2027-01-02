@@ -8,7 +8,6 @@ from ..sequence import Sequence
 class HashPrefixIndex:
     def __init__(self) -> None:
         self.hash_to_block_id: dict[int, int] = {}
-        # DP 副本开启后记录键集合变化，单进程引擎保持 None，不产生额外开销。
         self.recorder: KVEventRecorder | None = None
 
     def match(self, seq: Sequence, pool: BlockManager) -> list[int]:

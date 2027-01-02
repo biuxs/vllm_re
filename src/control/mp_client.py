@@ -66,9 +66,8 @@ class CoreRequest(msgspec.Struct):
 class CoreOutput(msgspec.Struct):
     outputs: list[EngineCoreOutput]
     metric: int = 0
-    # 本步前缀索引的增量变化，路由器据此维护各副本的缓存视图。
     kv_events: list[KVCacheEvent] = msgspec.field(default_factory=list)
-    # 副本累计值，客户端只保留最新一份。
+    # 事件是增量，token 数是副本启动以来的累计值。
     num_query_tokens: int = 0
     num_hit_tokens: int = 0
 
@@ -163,7 +162,6 @@ class MPClient(EngineCoreClient):
             load_weight=config.dp_routing_load_weight,
             max_imbalance=config.dp_routing_max_imbalance,
         )
-        # 各副本上报的累计 (请求 token, 命中 token)，用来对照路由器的预测。
         self._replica_hits: list[tuple[int, int]] = [(0, 0)] * self.dp_size
 
         ctx = mp.get_context("spawn")
@@ -275,7 +273,7 @@ class MPClient(EngineCoreClient):
             for sock in socks:
                 rank = self._sock_rank[sock]
                 msg = self._dec.decode(sock.recv())
-                # 先应用缓存事件，撤掉 prefill 登记时已发布的块就在 cached 里。
+                # on_outputs 会清掉 prefill 的临时记录，先记下这一步实际写入的块。
                 self._router.apply_events(rank, msg.kv_events)
                 self._replica_hits[rank] = (msg.num_query_tokens, msg.num_hit_tokens)
                 self._router.on_outputs(msg.outputs)

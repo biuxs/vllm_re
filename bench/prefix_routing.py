@@ -1,7 +1,4 @@
-"""DP 前缀感知路由对照：同一分组前缀负载下比较 round_robin 与 prefix。
-
-负载分两波：第一波每组一条请求，把各组前缀写进某个副本；第二波是同组的后续请求，
-按组连续到达。只有被派到持有该组前缀的副本时，第二波请求才能复用 KV。
+"""比较轮询和前缀路由的 KV 命中率。每组先跑一条请求，再按组连续发送其余请求。
 
     python bench/prefix_routing.py --dp 2 --groups 8 --per-group 8 --prefix-len 2048
 """
@@ -62,7 +59,7 @@ def run_policy(policy: str, args) -> dict:
     )
     try:
         sp = SamplingParams(temperature=0.0, max_tokens=args.max_tokens, ignore_eos=True)
-        # 预热用与负载无关的 token，避免污染前缀缓存。
+        # 预热输入只有 64 个 token，填不满一个 256 token 的缓存块。
         _run_wave(engine, [dummy_ids(64, salt=900_000 + i) for i in range(2 * args.dp)], sp)
         base = engine.prefix_cache_stats()
 

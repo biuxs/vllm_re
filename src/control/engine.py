@@ -183,7 +183,7 @@ class Engine:
         return self._client.engine_core.scheduler
 
     def prefix_cache_stats(self) -> dict:
-        """累计前缀命中；DP 时还包含路由器的派发与预测命中统计。"""
+        """返回累计命中数和命中率。多副本时另列各副本的请求数和命中数。"""
         return self._client.stats()
 
     @property

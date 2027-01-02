@@ -255,19 +255,19 @@ def main() -> None:
         "--dp-routing",
         choices=("prefix", "round_robin"),
         default=None,
-        help="DP 请求路由：prefix=前缀缓存感知，round_robin=轮询",
+        help="按前缀和负载选副本（prefix），或轮询分发（round_robin）",
     )
     p.add_argument(
         "--dp-routing-load-weight",
         type=float,
         default=None,
-        help="前缀路由中副本排队 prefill 的权重（默认 0.5，越小越偏向缓存）",
+        help="排队的 prefill token 权重，越小越倾向复用 KV（默认 0.5）",
     )
     p.add_argument(
         "--dp-routing-max-imbalance",
         type=int,
         default=None,
-        help="副本在途请求最多比最空闲副本多出多少（默认 16）",
+        help="与最空闲副本的在途请求数差值上限（默认 16，0 表示只选最空闲的副本）",
     )
     p.add_argument(
         "--pp-layer-counts",

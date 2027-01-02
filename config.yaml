@@ -35,9 +35,9 @@ enable_zos: false
 tp_size: 1
 pp_size: 1
 dp_size: 1
-dp_routing: "prefix"           # prefix=前缀缓存感知路由，round_robin=轮询
-dp_routing_load_weight: 0.5    # 排队 prefill 相对重算 prefill 的权重，越小越偏向缓存
-dp_routing_max_imbalance: 16   # 副本在途请求最多比最空闲副本多出的条数
+dp_routing: "prefix"           # prefix / round_robin
+dp_routing_load_weight: 0.5    # 值越小，越倾向复用已有的 KV
+dp_routing_max_imbalance: 16   # 与最空闲副本的在途请求数差值上限
 pp_layer_counts: null
 device_ids: null
 nccl_port: 29500

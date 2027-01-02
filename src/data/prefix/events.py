@@ -1,9 +1,4 @@
-"""前缀索引的增量事件，DP 副本据此向路由器上报缓存状态。
-
-事件只反映 ``hash_to_block_id`` 键集合的变化：键出现记 STORED，键删除记 REMOVED。
-同一哈希被另一物理页覆盖时键集合不变，不产生事件，所以路由器看到的集合
-与副本 ``match`` 能命中的哈希保持一致。
-"""
+"""DP 副本只上报新增和移除的块哈希，同一哈希换页时无需通知路由器。"""
 
 from __future__ import annotations
 
@@ -23,7 +18,7 @@ class KVCacheEvent(msgspec.Struct, array_like=True):
 
 
 class KVEventRecorder:
-    """按发生顺序记录事件，相邻同类事件合并成一条以减小消息体积。"""
+    """只合并相邻的同类事件，保留同一块先淘汰再写回的顺序。"""
 
     def __init__(self) -> None:
         self._events: list[KVCacheEvent] = []
