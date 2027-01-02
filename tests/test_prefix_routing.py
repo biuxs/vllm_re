@@ -35,7 +35,6 @@ def _step(sched):
 
 
 def _drive(router, replicas):
-    """模拟 MPClient 的收包顺序：先应用缓存事件，再处理同一步的输出。"""
     while any(not s.is_finished() for s in replicas):
         for rank, sched in enumerate(replicas):
             if sched.is_finished():
@@ -70,7 +69,7 @@ def test_index_events_mirror_keyset_through_eviction():
             removed += sum(len(e.block_hashes) for e in events if e.kind == KVEventKind.REMOVED)
             _apply(keys, events)
             assert keys == set(sched.kv.index.hash_to_block_id)
-    assert removed > 0, "小显存池应触发淘汰并上报 REMOVED"
+    assert removed > 0
 
 
 def test_events_disabled_by_default():
@@ -126,7 +125,6 @@ def test_reported_cache_attracts_requests_until_removed():
     router.forget(partial.seq_id)
 
     router.apply_events(1, [KVCacheEvent(int(KVEventKind.REMOVED), hashes[:2])])
-    # 缓存清空后不再偏向副本 1，按轮询指针派到副本 0。
     assert router.route(_seq(_prefix(0) + [7])) == 0
 
 
@@ -212,16 +210,18 @@ def test_prefill_load_can_outweigh_a_cache_hit():
     assert router.stats()["load_overrides"] == 1
 
 
-def _two_wave_hits(policy):
+def _two_wave_hits(policy, *, interleaved=False):
     replicas = [_replica(), _replica()]
     router = PrefixAwareRouter(2, BS, policy=policy)
     groups = range(4)
-    # 第一波：每组一条请求，把各组前缀写进某个副本的缓存。
+    # 首轮 A、C 在副本 0，B、D 在副本 1。
     _submit(router, replicas, [_seq(_prefix(g) + [g, 0]) for g in groups])
     _drive(router, replicas)
     before = sum(s.kv.num_hit_tokens for s in replicas)
-    # 第二波：同组的后续请求按组连续到达，只有被路由到持有前缀的副本才能命中。
-    _submit(router, replicas, [_seq(_prefix(g) + [g, i]) for g in groups for i in range(1, 4)])
+    requests = [(g, i) for g in groups for i in range(1, 4)]
+    if interleaved:
+        requests.sort(key=lambda pair: pair[1])  # ABCD ABCD ABCD
+    _submit(router, replicas, [_seq(_prefix(g) + [g, i]) for g, i in requests])
     _drive(router, replicas)
     after = sum(s.kv.num_hit_tokens for s in replicas)
     return after - before, router.stats()
@@ -231,7 +231,13 @@ def test_prefix_routing_finds_cache_across_replicas():
     prefix_hits, stats = _two_wave_hits("prefix")
     rr_hits, _ = _two_wave_hits("round_robin")
     assert prefix_hits == 12 * PREFIX
-    assert rr_hits < prefix_hits
+    assert rr_hits == 8 * PREFIX
     assert stats["prefix_routed"] == 12
     assert [v["routed"] for v in stats["replicas"]] == [8, 8]
     assert all(v["inflight"] == 0 and v["pending_prefill_tokens"] == 0 for v in stats["replicas"])
+
+
+def test_round_robin_also_hits_when_request_order_repeats():
+    for policy in ("round_robin", "prefix"):
+        hits, _ = _two_wave_hits(policy, interleaved=True)
+        assert hits == 12 * PREFIX

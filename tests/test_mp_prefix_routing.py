@@ -1,4 +1,4 @@
-"""通过真实的 MPClient、ZeroMQ 和两个 EngineCore 进程验证路由，只替换 GPU 执行器。"""
+"""两个 EngineCore 走 ZeroMQ IPC，CPU 执行器返回固定的采样结果。"""
 
 from types import SimpleNamespace
 from unittest.mock import patch
